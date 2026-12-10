@@ -26,3 +26,8 @@ ADRs capture significant decisions. They explain why, not just what.
 | Category | ID | Title | Status | Date |
 | --- | --- | --- | --- | --- |
 | Operational | [OP-0001](operational/OP-0001-record-architecture-decisions.md) | Record architecture decisions | Accepted | 2026-11-25 |
+| Operational | [OP-0002](operational/OP-0002-runners-check-free-disk-space-before-every-job.md) | Runners check free disk space before every job | Accepted | 2026-12-10 |
+| Operational | [OP-0003](operational/OP-0003-releases-and-distribution.md) | Releases and distribution | Accepted | 2026-12-10 |
+| Platform | [PLT-0001](platform/PLT-0001-runners-are-windows-containers-on-the-host-docker-pipe-under-compose.md) | Runners are Windows containers on the host's Docker pipe, under Compose | Accepted | 2026-12-10 |
+| Platform | [PLT-0002](platform/PLT-0002-the-fleet-is-configured-per-owner.md) | The fleet is configured per owner | Accepted | 2026-12-10 |
+| Security | [SEC-0001](security/SEC-0001-security-model.md) | Security model | Accepted | 2026-12-10 |

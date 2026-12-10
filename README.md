@@ -4,7 +4,9 @@ A PowerShell module that runs private, self-hosted GitHub Actions runners in Win
 
 Each runner is a Nano Server container that drives the host's Docker engine through its named pipe. Jobs build and run containers on the host, and reuse its cached base layers. Optionally, the fleet also runs an artifact cache on a fixed address that builds can download through.
 
-windows-nano-demos uses it for its own fleet. Its configuration, [`../fleet.psd1`](../fleet.psd1), is a complete example.
+[zippy1981/windows-nano-demos](https://github.com/zippy1981/windows-nano-demos), where the module started, uses it for its own fleet. Its configuration, [`ci/runner-fleet/fleet.psd1`](https://github.com/zippy1981/windows-nano-demos/blob/main/ci/runner-fleet/fleet.psd1), is a complete example, and a copy is in [`tests/fixtures/repo.psd1`](tests/fixtures/repo.psd1).
+
+Released under the [MIT licence](LICENSE). Report security problems as [SECURITY.md](SECURITY.md) says.
 
 ## Read this first: security
 
@@ -31,8 +33,25 @@ A self-hosted runner with the Docker pipe is **administrator on the host**. Any 
 - **Docker Engine in Windows containers mode**, with the `Containers` feature, and enough disk for base images and build cache: 100 GB or more is comfortable. The module refuses to start runners below `Disk.MinFreeGB` free (20 GB by default).
 - **PowerShell 7.4 or later**, run as an administrator on the host.
 - **The `gh` CLI**, logged in as an administrator of the repository or organization, so the module can fetch registration tokens. Or pass a token to `-RegistrationToken` yourself.
-- **A runner image**: [`zippy1981/windows-nano-gh-runner`](https://hub.docker.com/r/zippy1981/windows-nano-gh-runner) (built from [`nano-server-gh-runner`](../../../nano-server/nano-server-gh-runner/README.md)), or your own image with the same entrypoint contract (`RUNNER_URL`, `RUNNER_TOKEN`, `RUNNER_NAME`, `RUNNER_LABELS`, `RUNNER_GROUP`). Pull it before starting the fleet.
+- **A runner image**: [`zippy1981/windows-nano-gh-runner`](https://hub.docker.com/r/zippy1981/windows-nano-gh-runner) (built from windows-nano-demos' [`nano-server-gh-runner`](https://github.com/zippy1981/windows-nano-demos/tree/main/nano-server/nano-server-gh-runner)), or your own image that meets [the runner image contract](#the-runner-image-contract). Pull it before starting the fleet.
 - **docker compose**: the module downloads the pinned standalone binary and checks its SHA-256 (`Install-Compose`), so no plugin is needed.
+
+## Install
+
+Download `RunnerFleet-<version>.zip` and `SHA256SUMS` from a [release](https://github.com/kothar-hq/windows-runner-fleet/releases), check the hash, and import the `RunnerFleet` folder inside:
+
+```pwsh
+$version = '0.3.0'
+$base = "https://github.com/kothar-hq/windows-runner-fleet/releases/download/v$version"
+curl.exe -fsSLO "$base/RunnerFleet-$version.zip"
+curl.exe -fsSLO "$base/SHA256SUMS"
+$expected = ((Get-Content SHA256SUMS) -match "RunnerFleet-$version.zip") -split '\s+' | Select-Object -First 1
+if ((Get-FileHash "RunnerFleet-$version.zip" -Algorithm SHA256).Hash -ne $expected) { throw 'checksum mismatch' }
+Expand-Archive "RunnerFleet-$version.zip" -DestinationPath C:\fleet\modules
+Import-Module C:\fleet\modules\RunnerFleet
+```
+
+A script that starts a fleet should pin the version **and** its SHA-256, rather than read `SHA256SUMS` at run time: the module runs as an administrator with the Docker pipe ([OP-0003](docs/adr/operational/OP-0003-releases-and-distribution.md)). The module isn't on the PowerShell Gallery yet.
 
 ## Getting started
 
@@ -168,7 +187,34 @@ Whatever the configuration says, the module:
 - never starts, scales or stops a compose project or container whose name doesn't start with `Prefix`, or a hand-started container that doesn't match `HandStarted`;
 - stops runners only after GitHub reports them idle, unless `-Force`;
 - refuses to start runners on a low disk, unless `-SkipDiskCheck`;
-- holds a registration token only for the `compose up` that needs it.
+- holds a registration token only for the `compose up` that needs it;
+- in `Test-FleetCompose`, only creates and removes projects named `ci-compose-*`, on a subnet that doesn't overlap the fleet's.
+
+[SEC-0001](docs/adr/security/SEC-0001-security-model.md) records the security model.
+
+## The runner image contract
+
+The module doesn't build a runner image; it starts one. An image works with the compose files when it:
+
+- runs on Nano Server (or Server Core) under **process isolation**, at a Windows version the host can run;
+- registers and runs the GitHub Actions runner from these variables: `RUNNER_URL` (the repository or organization URL), `RUNNER_TOKEN` (a registration token, only needed the first time), `RUNNER_NAME`, `RUNNER_LABELS` (comma-separated) and `RUNNER_GROUP` (optional, organizations only);
+- keeps its registration between restarts, since the services restart unless stopped;
+- talks to Docker through `\\.\pipe\docker_engine`, which the compose files mount from `Docker.Pipe`;
+- ideally sets `ACTIONS_RUNNER_HOOK_JOB_STARTED` to a hook that reads free space under `C:\fleet-disk-probe` and fails the job below `FLEET_MIN_FREE_GB` ([OP-0002](docs/adr/operational/OP-0002-runners-check-free-disk-space-before-every-job.md));
+- for `Test-FleetCompose`, has `pwsh`, `curl.exe` and the `docker` CLI, which `compose.ci.yaml`'s connectivity check runs instead of the runner.
+
+The artifact cache image, when `Cache.Enabled` is `$true`, answers `http://localhost:8080/healthz`, serves its root certificate at `http://<Cache.Ip>:8080/root.crt`, and keeps its data in `C:\cache` and `C:\caddy-data`. windows-nano-demos' [`nano-server-artifact-cache`](https://github.com/zippy1981/windows-nano-demos/tree/main/nano-server/nano-server-artifact-cache) is one.
+
+## Development
+
+CI runs on GitHub-hosted runners only (`.github/workflows/ci.yml`): actionlint, PSScriptAnalyzer with the rules in `tools/psscriptanalyzer/`, pytest for the compose files' safety rules, Pester on Windows, `compose config` for every file combination, and `Test-FleetCompose` end to end on `windows-2025` (weekly, by hand, and on pull requests that change `compose/`). Locally:
+
+```sh
+make lint   # markdownlint, ADR validation, PSScriptAnalyzer
+make test   # pytest (uv) and Pester
+```
+
+A release is a merged pull request that changes `ModuleVersion` in `RunnerFleet.psd1`, with a matching section in [CHANGELOG.md](CHANGELOG.md) ([OP-0003](docs/adr/operational/OP-0003-releases-and-distribution.md)). Comments in the compose files that cite "ADR 00NN" refer to windows-nano-demos' [ADRs](https://github.com/zippy1981/windows-nano-demos/tree/main/docs/adr); this repository's are in [docs/adr](docs/adr/README.md).
 
 ## Files
 
