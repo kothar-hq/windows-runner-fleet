@@ -1,0 +1,183 @@
+name: ci
+
+# Everything runs on GitHub-hosted runners (no self-hosted leg: see SEC-0001). Markdown and ADRs are checked by the
+# template's markdown-lint.yml and adr-governance.yml.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # The end-to-end compose test pulls Windows images, so it runs weekly and on pull requests that change compose/.
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ACTIONLINT_VERSION: 1.7.12
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  PSSCRIPTANALYZER_VERSION: 1.25.0
+  PESTER_VERSION: 5.7.1
+  UV_PYTHON: '3.14'
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          curl -fsSL -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tar.gz" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/actionlint"
+          tar -xzf actionlint.tar.gz -C "${RUNNER_TEMP}/actionlint" actionlint
+          rm actionlint.tar.gz
+          "${RUNNER_TEMP}/actionlint/actionlint" -color
+      - name: PSScriptAnalyzer, with the repository's custom rules
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION -Force -Scope CurrentUser
+          ./scripts/Invoke-ScriptAnalyzer.ps1
+
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: The compose files' safety rules
+        run: uv run --frozen pytest
+
+  pester:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Pester
+        shell: pwsh
+        run: Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Force -Scope CurrentUser -SkipPublisherCheck
+      - name: Pester
+        shell: pwsh
+        run: |
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          $configuration = New-PesterConfiguration
+          $configuration.Run.Path = './tests'
+          $configuration.Run.Exit = $true
+          $configuration.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $configuration
+
+  # Whether a pull request changes compose/, which decides if the end-to-end test runs on it.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      compose: ${{ steps.diff.outputs.compose }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "${BASE}" ] && git diff --name-only "${BASE}" "${HEAD}" -- compose/ .github/workflows/ci.yml | grep -q .; then
+            echo "compose=true" >>"${GITHUB_OUTPUT}"
+          else
+            echo "compose=false" >>"${GITHUB_OUTPUT}"
+          fi
+
+  compose-config:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: compose config for every file combination
+        shell: pwsh
+        run: ./scripts/Test-ComposeConfig.ps1 -ConfigPath ./tests/fixtures/hosted.psd1
+
+  # Test-FleetCompose end to end (cache MISS then HIT, restart, runner1's connectivity check) under process isolation
+  # on the hosted runner's own Docker engine. The real-host test is windows-nano-demos' Compose files workflow.
+  compose-e2e:
+    needs: changes
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.compose == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CONFIG: ./tests/fixtures/hosted.psd1
+      CACHE_IMAGE: docker.io/zippy1981/windows-nano-artifact-cache:2025
+      RUNNER_IMAGE: docker.io/zippy1981/windows-nano-gh-runner:2025
+      CLIENT_IMAGE: mcr.microsoft.com/windows/nanoserver:ltsc2025-amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Docker and the pinned compose
+        shell: pwsh
+        run: |
+          docker version
+          if ($LASTEXITCODE) { throw 'no docker engine on this runner' }
+          Import-Module ./RunnerFleet.psd1
+          $compose = Install-Compose -ConfigPath $env:CONFIG
+          & $compose version
+          "COMPOSE_EXE=$compose" >> $env:GITHUB_ENV
+      - name: Pull the images
+        shell: pwsh
+        run: |
+          foreach ($image in $env:CACHE_IMAGE, $env:RUNNER_IMAGE, $env:CLIENT_IMAGE) {
+              docker pull --quiet $image
+              if ($LASTEXITCODE) { throw "pulling $image failed: $LASTEXITCODE" }
+          }
+      # The attempt number keeps a re-run's project apart from the attempt before it
+      - name: Test-FleetCompose
+        shell: pwsh
+        env:
+          PROJECT: ci-compose-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          Import-Module ./RunnerFleet.psd1
+          Test-FleetCompose -ConfigPath $env:CONFIG -ComposeExe $env:COMPOSE_EXE -Project $env:PROJECT `
+              -CacheImage $env:CACHE_IMAGE -RunnerImage $env:RUNNER_IMAGE -ClientImage $env:CLIENT_IMAGE
+      # A cancelled job never reaches Test-FleetCompose's own cleanup. always() runs this step on cancellation too.
+      - name: Clean up the Test-FleetCompose project
+        if: always() && env.COMPOSE_EXE != ''
+        shell: pwsh
+        env:
+          PROJECT: ci-compose-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          Import-Module ./RunnerFleet.psd1
+          Test-FleetCompose -ConfigPath $env:CONFIG -ComposeExe $env:COMPOSE_EXE -Project $env:PROJECT -CacheImage $env:CACHE_IMAGE -CleanupOnly
+
+  # The one required status check: every job above passed, or (the end-to-end test) was skipped.
+  ci:
+    if: always()
+    needs: [lint, pytest, pester, changes, compose-config, compose-e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the other jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: ${RESULTS}"
+          for result in ${RESULTS}; do
+            case "${result}" in
+              success|skipped) ;;
+              *) exit 1 ;;
+            esac
+          done

@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-Pester tests for the RunnerFleet module and the wrapper scripts in ci/runner-fleet/.
+Pester tests for the RunnerFleet module.
 .DESCRIPTION
 Mocks docker, gh, curl.exe, Get-PSDrive and docker compose, so nothing starts, stops, registers or downloads, and
-the real disk doesn't matter. Runs the module against this repository's fleet.psd1 and against a configuration for
-another owner: an organization, another prefix, no artifact cache and another docker pipe.
+the real disk doesn't matter. Runs the module against a repository's fleet (fixtures/repo.psd1, windows-nano-demos'
+configuration) and against a configuration for another owner: an organization, another prefix, no artifact cache
+and another docker pipe.
 .EXAMPLE
-Invoke-Pester -Path ./ci/runner-fleet/RunnerFleet/tests
+Invoke-Pester -Path ./tests
 #>
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '', Justification = 'The fake compose and mocks run in the module''s scope, so what they record is global')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'A made-up token, to test that -RegistrationToken is used')]
@@ -16,9 +17,9 @@ param()
 
 BeforeAll {
     $script:moduleDir = Split-Path -Parent $PSScriptRoot
-    $script:fleetDir = Split-Path -Parent $script:moduleDir
-    $script:repoConfig = Join-Path $script:fleetDir 'fleet.psd1'
-    Import-Module $script:moduleDir -Force
+    $script:repoConfig = Join-Path $PSScriptRoot 'fixtures/repo.psd1'
+    # By the manifest's path: the checkout's folder isn't named RunnerFleet
+    Import-Module (Join-Path $script:moduleDir 'RunnerFleet.psd1') -Force
 
     # Every variable the module reads or sets, so the developer's shell can't change a result, and is restored.
     $script:variables = @('RUNNER_FLEET_CONFIG', 'RUNNER_TOKEN', 'RUNNER_REPO', 'RUNNER_NAME_PREFIX', 'FLEET_SCOPE', 'FLEET_OWNER',
@@ -116,31 +117,8 @@ Describe 'RunnerFleet' {
         }
     }
 
-    Describe 'wrapper scripts' {
-        It '<Script> takes the same parameters as <Function>' -ForEach @(
-            @{ Script = 'Install-Compose.ps1'; Function = 'Install-Compose' }
-            @{ Script = 'Test-FleetDiskSpace.ps1'; Function = 'Test-FleetDiskSpace' }
-            @{ Script = 'Start-RunnerFleet.ps1'; Function = 'Start-RunnerFleet' }
-            @{ Script = 'Start-RepoRunners.ps1'; Function = 'Start-RepoRunner' }
-            @{ Script = 'Stop-ActionRunners.ps1'; Function = 'Stop-ActionRunner' }
-            @{ Script = 'Set-RunnerCount.ps1'; Function = 'Set-RunnerCount' }
-            @{ Script = 'test-compose.ps1'; Function = 'Test-FleetCompose' }
-        ) {
-            $scriptCommand = Get-Command (Join-Path $script:fleetDir $Script)
-            $scriptCommand.Parameters.Keys | Sort-Object | Should -Be ((Get-Command $Function).Parameters.Keys | Sort-Object)
-            # Same positions too, so positional calls written for the old scripts still bind the same way.
-            $positional = { param($c) $c.Parameters.Values | Where-Object { $_.ParameterSets.Values.Position -ge 0 } | ForEach-Object Name }
-            @(& $positional $scriptCommand) | Should -Be @(& $positional (Get-Command $Function))
-        }
-
-        It 'Test-FleetDiskSpace.ps1 forwards to the module' {
-            $result = & (Join-Path $script:fleetDir 'Test-FleetDiskSpace.ps1') -DockerRootDir "$($env:SystemDrive ?? 'C:')\docker" -MinFreeGB 0
-            $result.Enough | Should -BeTrue
-        }
-    }
-
     Describe 'Get-FleetConfig' {
-        Context 'this repository''s fleet.psd1' {
+        Context 'a repository''s fleet (windows-nano-demos)' {
             BeforeAll { $script:repo = Get-FleetConfig -Path $script:repoConfig -ComputerName HOST }
 
             It 'reproduces the fleet as it was before the module was generic' {
@@ -166,8 +144,8 @@ Describe 'RunnerFleet' {
             }
 
             It 'finds the cache''s build context relative to the file' {
-                $script:repo.CacheBuildContext | Should -Be ([IO.Path]::GetFullPath((Join-Path $script:fleetDir '../../nano-server/nano-server-artifact-cache')))
-                Test-Path $script:repo.CacheBuildContext | Should -BeTrue
+                $fixtures = Split-Path -Parent $script:repoConfig
+                $script:repo.CacheBuildContext | Should -Be ([IO.Path]::GetFullPath((Join-Path $fixtures '../../nano-server/nano-server-artifact-cache')))
             }
         }
 
