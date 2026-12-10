@@ -1,0 +1,45 @@
+name: Task
+description: Track a chore, refactor, or operational task
+title: "[Task]: "
+labels: ["task"]
+body:
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective
+    validations:
+      required: true
+  - type: textarea
+    id: checklist
+    attributes:
+      label: Checklist / subissues
+      placeholder: |
+        - [ ] Subissue #
+        - [ ]
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Blocked by / blocking / related issues.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+    validations:
+      required: true
+  - type: dropdown
+    id: adr
+    attributes:
+      label: ADR required?
+      options:
+        - "No"
+        - "Yes - operational"
+        - "Yes - business"
+        - "Yes - security"
+        - "Yes - platform"
+        - "Yes - product"
+        - "Yes - data governance"
+    validations:
+      required: true

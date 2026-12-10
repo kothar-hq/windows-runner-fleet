@@ -1,0 +1,25 @@
+---
+name: adr-governance
+description: Create, validate, and supersede categorized ADRs with immutable-main rules. Use when making or reviewing significant decisions.
+---
+
+# ADR governance
+
+## Create
+
+- Pick category: OP/BIZ/PRD/SEC/PLT/DAT.
+- Copy template from `docs/adr/templates/`.
+- Name `PREFIX-NNNN-kebab-title.md`.
+- Set `Date`, `Status: Proposed` on branch.
+
+## Merge to main
+
+- Status must be `Accepted` or `Superseded`.
+- Never edit accepted ADR body on main.
+- Supersede by adding new ADR and changing old ADR only: `Status`, `Superseded by`.
+
+## Validate
+
+```sh
+python3 scripts/validate-adrs.py
+```

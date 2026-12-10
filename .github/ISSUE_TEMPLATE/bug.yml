@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a defect or regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What is broken?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: Who/what is affected?
+  - type: dropdown
+    id: adr
+    attributes:
+      label: ADR required?
+      options:
+        - "No"
+        - "Yes - operational"
+        - "Yes - business"
+        - "Yes - security"
+        - "Yes - platform"
+        - "Yes - product"
+        - "Yes - data governance"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots
+      render: text

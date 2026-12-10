@@ -1,0 +1,30 @@
+name: ADR Governance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/adr/**'
+      - 'scripts/validate-adrs.py'
+      - '.github/workflows/adr-governance.yml'
+  pull_request:
+    paths:
+      - 'docs/adr/**'
+      - 'scripts/validate-adrs.py'
+      - '.github/workflows/adr-governance.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Validate ADRs
+        run: python3 scripts/validate-adrs.py

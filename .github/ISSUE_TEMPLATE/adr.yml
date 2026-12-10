@@ -1,0 +1,38 @@
+name: ADR request
+description: Propose an architecture/business/security decision
+title: "[ADR]: "
+labels: ["adr"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Operational (OP)
+        - Business (BIZ)
+        - Product (PRD)
+        - Security (SEC)
+        - Platform (PLT)
+        - Data/Governance (DAT)
+    validations:
+      required: true
+  - type: textarea
+    id: decision
+    attributes:
+      label: Decision needed
+    validations:
+      required: true
+  - type: textarea
+    id: drivers
+    attributes:
+      label: Drivers / constraints
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: Options considered
+  - type: input
+    id: deadline
+    attributes:
+      label: Decision deadline
