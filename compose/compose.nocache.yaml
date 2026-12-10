@@ -1,0 +1,14 @@
+# Overrides for a fleet without the artifact cache (Cache.Enabled = $false in the fleet's configuration).
+# Start-RunnerFleet merges this over compose.yaml and starts only the runners: without the dependency, compose
+# never starts the cache service, so no cache image is needed.
+services:
+  runner1:
+    depends_on: !reset {}
+  runner2:
+    depends_on: !reset {}
+  runner3:
+    depends_on: !reset {}
+  runner4:
+    depends_on: !reset {}
+  runner5:
+    depends_on: !reset {}
