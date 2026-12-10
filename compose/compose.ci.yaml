@@ -21,7 +21,8 @@ services:
       - -NoLogo
       - -NoProfile
       - -Command
-      # $$ is a literal $ to Compose. Checks the docker pipe, the cache by address and by name, and GitHub.
+      # $$ is a literal $ to Compose. Checks the docker pipe, the cache by address and by name, GitHub, and the disk
+      # probe volume the job-started hook reads (ADR 0021).
       # Each health check is tried for up to 30 seconds: right after the cache restarts, Windows' container DNS
       # doesn't resolve its alias for a few seconds (curl exit 6), and test-compose.ps1 restarts it just before this.
       - >-
@@ -33,7 +34,10 @@ services:
         foreach ($$try in 1..15) { $$body = curl.exe -fsS -m 10 $$url; if ($$body -eq 'ok') { break }; Start-Sleep 2 };
         if ($$body -ne 'ok') { "no health from $$url"; exit 11 }; "$$url ok after $$try tries" };
         curl.exe -fsS -m 10 -o NUL https://api.github.com; if ($$LASTEXITCODE) { exit 12 };
-        'github reachable'; 'runner check passed'
+        'github reachable';
+        if (-not (Test-Path C:\fleet-disk-probe)) { 'no disk probe at C:\fleet-disk-probe'; exit 13 };
+        "disk probe mounted, FLEET_MIN_FREE_GB=$${env:FLEET_MIN_FREE_GB}";
+        'runner check passed'
 
 volumes:
   cache: {}

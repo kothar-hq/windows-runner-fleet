@@ -17,11 +17,19 @@ x-runner: &runner
     - type: npipe
       source: \\.\pipe\docker_engine
       target: \\.\pipe\docker_engine
+    # The disk probe (ADR 0021): a named volume lives on the host's Docker data-root drive, so the job-started hook
+    # reads the host's free space through it. A container's own C: is a 127 GB sandbox and says nothing about the host.
+    - type: volume
+      source: disk-probe
+      target: C:\fleet-disk-probe
+      read_only: true
 
 x-runner-env: &runner-env
   RUNNER_URL: https://github.com/${RUNNER_REPO:-zippy1981/windows-nano-demos}
   RUNNER_TOKEN: ${RUNNER_TOKEN:-}
   RUNNER_LABELS: ${RUNNER_LABELS:-nanoserver,docker}
+  # The job-started hook fails a job when the probe shows less than this many GB free; 0 turns it off.
+  FLEET_MIN_FREE_GB: ${FLEET_MIN_FREE_GB:-20}
   # For builds that use the cache (follow-up in ADR 0015): docker build --network $ARTIFACT_CACHE_NETWORK
   ARTIFACT_CACHE_IP: ${CACHE_IP:-172.31.250.10}
   ARTIFACT_CACHE_NETWORK: ${FLEET_NETWORK:-windows-nano-ci}
@@ -82,6 +90,9 @@ services:
     environment:
       <<: *runner-env
       RUNNER_NAME: ${RUNNER_NAME_PREFIX:-${COMPUTERNAME}}-nano5
+
+volumes:
+  disk-probe: {}
 
 networks:
   fleet:
