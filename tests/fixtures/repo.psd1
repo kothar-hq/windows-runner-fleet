@@ -2,6 +2,8 @@
 # repository runners named <COMPUTERNAME>-nano, -nano2 ... -nano5, the artifact cache on 172.31.250.0/24, and
 # <COMPUTERNAME>-base1, -base2 for windows-nano-baseimages. Never put a token here: the module rejects a Token key.
 @{
+    # The configuration schema this file is written for (README.md).
+    SchemaVersion = 1
     GitHub      = @{
         Scope      = 'Repo'
         Owner      = 'zippy1981'

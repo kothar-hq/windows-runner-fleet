@@ -14,6 +14,10 @@ $script:ComposeDir = Join-Path $PSScriptRoot 'compose'
 # The compose files have runner1 ... runner5.
 $script:MaxRunners = 5
 
+# The configuration schemas this version reads. A configuration file names its own with SchemaVersion; a breaking
+# change to the schema adds a new number here (and is a new major version of the module, minor while on 0.x).
+$script:SupportedSchemaVersions = @(1)
+
 # Bump both together, from the release's docker-compose-windows-x86_64.exe.sha256.
 $script:ComposeVersion = 'v5.7.0'
 $script:ComposeSha256 = 'f5dc759702aec5c0602e247aa861d14853216e3f481c4eaaf83621a035ecf92f'
@@ -58,6 +62,7 @@ function Get-FleetDefault {
     [OutputType([hashtable])]
     param()
     @{
+        SchemaVersion = $null
         GitHub      = @{ Scope = 'Repo'; Owner = ''; Repository = '' }
         Prefix      = 'runner-fleet'
         Project     = 'runner-fleet'
@@ -193,6 +198,12 @@ function Resolve-FleetConfig {
                     $problems.Add("$secret looks like a secret. Never store a token in the configuration: the module gets one at run time")
                 }
                 Merge-FleetSetting -Target $setting -Source $file -Problem $problems
+                if (-not $file.ContainsKey('SchemaVersion')) {
+                    $problems.Add("SchemaVersion is required: add SchemaVersion = $($script:SupportedSchemaVersions[-1]) to the file, for the schema in README.md")
+                }
+                elseif ("$($file.SchemaVersion)" -notin @($script:SupportedSchemaVersions | ForEach-Object { "$_" })) {
+                    $problems.Add("SchemaVersion $($file.SchemaVersion) isn't one this RunnerFleet reads ($($script:SupportedSchemaVersions -join ', ')): use a release that reads it, or update the file")
+                }
             }
         }
     }
@@ -281,6 +292,7 @@ function Resolve-FleetConfig {
         Problem = $problems
         Config  = [pscustomobject]@{
             ConfigPath             = $Path
+            SchemaVersion          = $setting.SchemaVersion
             Scope                  = $gh.Scope
             Owner                  = $gh.Owner
             Repository             = $gh.Repository
@@ -726,7 +738,7 @@ function Get-FleetConfig {
     .PARAMETER ComputerName
     The value of {ComputerName} in names and patterns. Defaults to this computer's name.
     .EXAMPLE
-    Get-FleetConfig -Path ./ci/runner-fleet/fleet.psd1
+    Get-FleetConfig -Path ./fleet.psd1
     .EXAMPLE
     Get-FleetConfig -Path ./fleet.psd1 -Override @{ 'Runner.Count' = 1 } | Select-Object RunnerNames
     #>

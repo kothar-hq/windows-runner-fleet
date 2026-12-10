@@ -31,8 +31,10 @@ BeforeAll {
 
     $script:configDir = Join-Path ([IO.Path]::GetTempPath()) "runnerfleet-tests-$([guid]::NewGuid().ToString('n'))"
     New-Item -ItemType Directory -Path $script:configDir | Out-Null
-    function script:New-TestConfig([string]$Name, [string]$Body) {
+    # Writes a configuration file, with SchemaVersion = 1 added unless the body names one or -NoSchemaVersion.
+    function script:New-TestConfig([string]$Name, [string]$Body, [switch]$NoSchemaVersion) {
         $path = Join-Path $script:configDir "$Name.psd1"
+        if (-not ($NoSchemaVersion -or $Body -match 'SchemaVersion')) { $Body = $Body -replace '^\s*@\{', '@{ SchemaVersion = 1; ' }
         Set-Content -LiteralPath $path -Value $Body
         $path
     }
@@ -226,6 +228,20 @@ Describe 'RunnerFleet' {
 
             It 'reports a missing file' {
                 { Get-FleetConfig -Path (Join-Path $script:configDir 'missing.psd1') } | Should -Throw '*doesn''t exist*'
+            }
+
+            It 'requires SchemaVersion in a file' {
+                $path = New-TestConfig 'no-schema' "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' } }" -NoSchemaVersion
+                { Get-FleetConfig -Path $path } | Should -Throw '*SchemaVersion is required: add SchemaVersion = 1*'
+            }
+
+            It 'refuses a schema it doesn''t read' {
+                $path = New-TestConfig 'schema-2' "@{ SchemaVersion = 2; GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' } }"
+                { Get-FleetConfig -Path $path } | Should -Throw "*SchemaVersion 2 isn't one this RunnerFleet reads (1)*"
+            }
+
+            It 'reports the schema it read' {
+                (Get-FleetConfig -Path $script:minimalConfig).SchemaVersion | Should -Be 1
             }
 
             It 'reports every problem at once' {

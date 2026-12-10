@@ -1,0 +1,155 @@
+name: release
+
+# A release is a merged pull request that changes ModuleVersion in RunnerFleet.psd1 (OP-0003). On main, when the tag
+# vX.Y.Z doesn't exist yet, this tests the module, builds RunnerFleet-X.Y.Z.zip and SHA256SUMS, and creates the tag
+# and the GitHub release. A manual run is a dry run: it builds and uploads the files as an artifact, and releases
+# nothing. Publishing to the PowerShell Gallery is off until the repository variable PSGALLERY_PUBLISH is 'true'.
+on:
+  push:
+    branches: [main]
+    paths:
+      - RunnerFleet.psd1
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PESTER_VERSION: 5.7.1
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Is this version released already?
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          $version = (Import-PowerShellDataFile ./RunnerFleet.psd1).ModuleVersion
+          "version=$version" >> $env:GITHUB_OUTPUT
+          gh release view "v$version" --repo $env:GITHUB_REPOSITORY *> $null
+          $exists = -not $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          $release = ($env:EVENT -eq 'push') -and -not $exists
+          "v$version $(if ($exists) { 'is released already' } else { 'is not released yet' }); release: $release"
+          "release=$($release.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: The changelog has a section for it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v heading="## ${VERSION}" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md >"${RUNNER_TEMP}/notes.md"
+          if ! grep -q '[^[:space:]]' "${RUNNER_TEMP}/notes.md"; then
+            echo "CHANGELOG.md has no section for ${VERSION}" >&2
+            exit 1
+          fi
+
+  build:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pester
+        shell: pwsh
+        run: |
+          Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Force -Scope CurrentUser -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          $configuration = New-PesterConfiguration
+          $configuration.Run.Path = './tests'
+          $configuration.Run.Exit = $true
+          Invoke-Pester -Configuration $configuration
+      - name: Build the zip and SHA256SUMS
+        shell: pwsh
+        run: ./scripts/Build-Release.ps1 -OutputDirectory ./dist | Format-List
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RunnerFleet-${{ needs.check.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    if: needs.check.outputs.release == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the tag and the GitHub release
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RunnerFleet-${{ needs.check.outputs.version }}
+          path: dist
+      - name: Check the files against SHA256SUMS
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+      - name: Release notes from the changelog
+        run: |
+          awk -v heading="## ${VERSION}" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md >"${RUNNER_TEMP}/notes.md"
+          {
+            echo
+            echo "SHA-256 of \`RunnerFleet-${VERSION}.zip\`: \`$(cut -d' ' -f1 dist/SHA256SUMS)\`"
+          } >>"${RUNNER_TEMP}/notes.md"
+      - name: Tag and create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "v${VERSION}" --notes-file "${RUNNER_TEMP}/notes.md" \
+            "dist/RunnerFleet-${VERSION}.zip" dist/SHA256SUMS
+
+  # Off until the owner sets PSGALLERY_PUBLISH and creates the release environment with PSGALLERY_API_KEY and a
+  # required reviewer (OP-0003).
+  gallery:
+    needs: [check, release]
+    if: vars.PSGALLERY_PUBLISH == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RunnerFleet-${{ needs.check.outputs.version }}
+          path: dist
+      - name: Publish to the PowerShell Gallery
+        shell: pwsh
+        env:
+          PSGALLERY_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          Expand-Archive "dist/RunnerFleet-$env:VERSION.zip" -DestinationPath "$env:RUNNER_TEMP/module"
+          Publish-PSResource -Path "$env:RUNNER_TEMP/module/RunnerFleet" -Repository PSGallery -ApiKey $env:PSGALLERY_API_KEY

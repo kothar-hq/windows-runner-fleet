@@ -65,8 +65,9 @@ A script that starts a fleet should pin the version **and** its SHA-256, rather 
 
    ```powershell
    @{
-       GitHub = @{ Owner = 'octo-org'; Repository = 'octo-repo' }
-       Runner = @{ Image = 'zippy1981/windows-nano-gh-runner:2025' }
+       SchemaVersion = 1
+       GitHub        = @{ Owner = 'octo-org'; Repository = 'octo-repo' }
+       Runner        = @{ Image = 'zippy1981/windows-nano-gh-runner:2025' }
    }
    ```
 
@@ -128,7 +129,7 @@ A PowerShell data file (`.psd1`). Settings come from, lowest precedence first:
 3. environment variables (below);
 4. function parameters, such as `-Count` or `-RunnerImage`.
 
-An unknown key is an error, so a typo can't silently leave a default in place.
+An unknown key is an error, so a typo can't silently leave a default in place. A file must say which schema it is written for with `SchemaVersion = 1`; a release refuses a schema it doesn't read, and a breaking change to the schema gets a new number and a new major version (minor while on 0.x).
 
 | Setting | Default | Environment variable | What it is |
 | --- | --- | --- | --- |
@@ -162,6 +163,7 @@ An organization's fleet, with no cache, on a second Docker engine:
 
 ```powershell
 @{
+    SchemaVersion = 1
     GitHub  = @{ Scope = 'Org'; Owner = 'octo-org' }
     Prefix  = 'octo-'
     Project = 'octo-builders'
