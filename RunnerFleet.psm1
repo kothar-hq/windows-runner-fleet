@@ -1188,9 +1188,10 @@ function Test-FleetCompose {
     }
 
     # Downloads the artifact through the cache's fixed address and returns the cache status of the final response.
+    # The CA goes under %TEMP%: current Nano Server images run as ContainerUser, who can't write to C:\.
     function Get-CachedDownload([string]$Label, [string]$Client) {
         $uri = [uri]$artifact
-        $script = "curl.exe -fsS -o C:\root.crt http://${CacheIp}:8080/root.crt && curl.exe -fsSL --resolve $($uri.Host):443:$CacheIp --cacert C:\root.crt --ssl-revoke-best-effort -o NUL -D - $artifact"
+        $script = "curl.exe -fsS -o %TEMP%\root.crt http://${CacheIp}:8080/root.crt && curl.exe -fsSL --resolve $($uri.Host):443:$CacheIp --cacert %TEMP%\root.crt --ssl-revoke-best-effort -o NUL -D - $artifact"
         $headers = docker run --rm --name "$Project-$Label" --network $Project $Client cmd /S /C $script | Out-String
         if ($LASTEXITCODE) { throw "client download $Label failed: $LASTEXITCODE" }
         $last = @($headers -split '(?m)^(?=HTTP/)' | Where-Object { $_.Trim() })[-1]
