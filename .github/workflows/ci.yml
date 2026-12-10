@@ -79,6 +79,23 @@ jobs:
           $configuration.Output.Verbosity = 'Detailed'
           Invoke-Pester -Configuration $configuration
 
+  # The release zip builds from the manifest's FileList and imports on its own, as release.yml will build it.
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the zip and SHA256SUMS
+        shell: pwsh
+        run: ./scripts/Build-Release.ps1 -OutputDirectory ./dist | Format-List
+      - name: Check them
+        working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS
+          unzip -l RunnerFleet-*.zip
+
   # Whether a pull request changes compose/, which decides if the end-to-end test runs on it.
   changes:
     runs-on: ubuntu-latest
@@ -166,7 +183,7 @@ jobs:
   # The one required status check: every job above passed, or (the end-to-end test) was skipped.
   ci:
     if: always()
-    needs: [lint, pytest, pester, changes, compose-config, compose-e2e]
+    needs: [lint, pytest, pester, pack, changes, compose-config, compose-e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
