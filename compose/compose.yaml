@@ -1,11 +1,13 @@
 # The self-hosted GitHub Actions runner fleet and the artifact cache on one nat network (ADR 0015,
-# plans/runner-fleet-compose.md). Start it with Start-RunnerFleet.ps1, which pins docker compose, creates the
-# cache folders and supplies a registration token. Every setting below can be overridden from the environment.
-name: ${FLEET_PROJECT:-windows-nano-ci}
+# plans/runner-fleet-compose.md). Start it with the RunnerFleet module's Start-RunnerFleet, which reads the fleet's
+# configuration (fleet.psd1), pins docker compose, checks free disk space, creates the cache folders and supplies a
+# registration token. It sets every variable below for the compose call only. The ones marked :? are required, so a
+# raw compose up never registers runners against the wrong owner, project or image.
+name: ${FLEET_PROJECT:?set FLEET_PROJECT, or start the fleet with Start-RunnerFleet}
 
 # Shared by every runner. The docker pipe needs process isolation (nano-server-gh-runner/README.md).
 x-runner: &runner
-  image: ${RUNNER_IMAGE:-windows-nano-gh-runner:2022}
+  image: ${RUNNER_IMAGE:?set RUNNER_IMAGE}
   isolation: process
   restart: unless-stopped
   depends_on:
@@ -15,7 +17,7 @@ x-runner: &runner
     - fleet
   volumes:
     - type: npipe
-      source: \\.\pipe\docker_engine
+      source: ${DOCKER_PIPE:-\\.\pipe\docker_engine}
       target: \\.\pipe\docker_engine
     # The disk probe (ADR 0021): a named volume lives on the host's Docker data-root drive, so the job-started hook
     # reads the host's free space through it. A container's own C: is a 127 GB sandbox and says nothing about the host.
@@ -25,18 +27,21 @@ x-runner: &runner
       read_only: true
 
 x-runner-env: &runner-env
-  RUNNER_URL: https://github.com/${RUNNER_REPO:-zippy1981/windows-nano-demos}
+  # owner/repository for repository runners, or the organization for organization runners
+  RUNNER_URL: https://github.com/${RUNNER_REPO:?set RUNNER_REPO}
   RUNNER_TOKEN: ${RUNNER_TOKEN:-}
   RUNNER_LABELS: ${RUNNER_LABELS:-nanoserver,docker}
+  RUNNER_GROUP: ${RUNNER_GROUP:-}
   # The job-started hook fails a job when the probe shows less than this many GB free; 0 turns it off.
   FLEET_MIN_FREE_GB: ${FLEET_MIN_FREE_GB:-20}
   # For builds that use the cache (follow-up in ADR 0015): docker build --network $ARTIFACT_CACHE_NETWORK
   ARTIFACT_CACHE_IP: ${CACHE_IP:-172.31.250.10}
-  ARTIFACT_CACHE_NETWORK: ${FLEET_NETWORK:-windows-nano-ci}
+  ARTIFACT_CACHE_NETWORK: ${FLEET_NETWORK:?set FLEET_NETWORK}
 
 services:
   artifact-cache:
-    image: ${CACHE_IMAGE:-windows-nano-artifact-cache:2025}
+    # A placeholder when the configuration has no cache (Cache.Enabled = $false): the service is then never started.
+    image: ${CACHE_IMAGE:-no-artifact-cache-configured}
     isolation: process
     restart: unless-stopped
     networks:
@@ -48,10 +53,10 @@ services:
     # CA private key: keep it readable only by Administrators and SYSTEM.
     volumes:
       - type: bind
-        source: ${CACHE_ROOT:-C:\ProgramData\windows-nano-demos\artifact-cache}\cache
+        source: ${CACHE_ROOT:-C:\ProgramData\RunnerFleet\artifact-cache}\cache
         target: C:\cache
       - type: bind
-        source: ${CACHE_ROOT:-C:\ProgramData\windows-nano-demos\artifact-cache}\caddy-data
+        source: ${CACHE_ROOT:-C:\ProgramData\RunnerFleet\artifact-cache}\caddy-data
         target: C:\caddy-data
     healthcheck:
       test: ["CMD", "curl.exe", "-fsS", "-m", "5", "http://localhost:8080/healthz"]
@@ -60,43 +65,43 @@ services:
       retries: 3
       start_period: 30s
 
-  # Registration names match the hand-started runners they replace, so GitHub keeps the same five runners.
+  # Registration names come from Runner.NameFormat in the fleet's configuration.
   runner1:
     <<: *runner
     environment:
       <<: *runner-env
-      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-${COMPUTERNAME}}-nano
+      RUNNER_NAME: ${RUNNER_NAME_1:?set RUNNER_NAME_1}
 
   runner2:
     <<: *runner
     environment:
       <<: *runner-env
-      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-${COMPUTERNAME}}-nano2
+      RUNNER_NAME: ${RUNNER_NAME_2:?set RUNNER_NAME_2}
 
   runner3:
     <<: *runner
     environment:
       <<: *runner-env
-      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-${COMPUTERNAME}}-nano3
+      RUNNER_NAME: ${RUNNER_NAME_3:?set RUNNER_NAME_3}
 
   runner4:
     <<: *runner
     environment:
       <<: *runner-env
-      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-${COMPUTERNAME}}-nano4
+      RUNNER_NAME: ${RUNNER_NAME_4:?set RUNNER_NAME_4}
 
   runner5:
     <<: *runner
     environment:
       <<: *runner-env
-      RUNNER_NAME: ${RUNNER_NAME_PREFIX:-${COMPUTERNAME}}-nano5
+      RUNNER_NAME: ${RUNNER_NAME_5:?set RUNNER_NAME_5}
 
 volumes:
   disk-probe: {}
 
 networks:
   fleet:
-    name: ${FLEET_NETWORK:-windows-nano-ci}
+    name: ${FLEET_NETWORK:?set FLEET_NETWORK}
     driver: nat
     ipam:
       config:

@@ -1,10 +1,18 @@
-# RunnerFleet: start, scale, drain and test the self-hosted GitHub Actions runner fleet under docker compose
-# (ADR 0015), with the disk-space guard of ADR 0021. The scripts in ci/runner-fleet/ are thin wrappers around these
-# functions, so their old paths keep working. Nothing here ever prunes, or touches a container it didn't select.
+# RunnerFleet: start, scale, drain and test a fleet of self-hosted GitHub Actions runners in Windows containers under
+# docker compose, with a free disk space guard. Everything specific to one owner (the GitHub owner and repository,
+# names, labels, images, network, cache, docker pipe, paths) comes from a configuration file, environment variables
+# and parameters, in that order of precedence (README.md has the schema).
+#
+# Safety rules, kept whatever the configuration says:
+# - nothing here ever prunes;
+# - it never starts, scales or stops a compose project or container outside the configured Prefix;
+# - it refuses to start runners when Docker's data-root drive is below the minimum free space, unless told to;
+# - registration tokens are fetched at run time, held only in the compose call's environment, and never stored.
 Set-StrictMode -Version 3.0
 
-# The compose files live next to the module's folder: ci/runner-fleet/.
-$script:FleetRoot = Split-Path -Parent $PSScriptRoot
+$script:ComposeDir = Join-Path $PSScriptRoot 'compose'
+# The compose files have runner1 ... runner5.
+$script:MaxRunners = 5
 
 # Bump both together, from the release's docker-compose-windows-x86_64.exe.sha256.
 $script:ComposeVersion = 'v5.7.0'
@@ -14,17 +22,296 @@ $script:ComposeSha256 = 'f5dc759702aec5c0602e247aa861d14853216e3f481c4eaaf83621a
 # cleanup touches nothing else: the live fleet's project and network are named differently and use another subnet.
 $script:TestProjectPrefix = 'ci-compose-'
 
+# Environment variables that override a setting, and the setting they override. Parameters override both.
+$script:EnvironmentOverrides = [ordered]@{
+    FLEET_SCOPE        = 'GitHub.Scope'
+    FLEET_OWNER        = 'GitHub.Owner'
+    FLEET_REPOSITORY   = 'GitHub.Repository'
+    FLEET_PREFIX       = 'Prefix'
+    FLEET_PROJECT      = 'Project'
+    RUNNER_IMAGE       = 'Runner.Image'
+    FLEET_RUNNER_COUNT = 'Runner.Count'
+    RUNNER_LABELS      = 'Runner.Labels'
+    RUNNER_GROUP       = 'Runner.Group'
+    FLEET_NETWORK      = 'Network.Name'
+    FLEET_SUBNET       = 'Network.Subnet'
+    FLEET_GATEWAY      = 'Network.Gateway'
+    FLEET_CACHE        = 'Cache.Enabled'
+    CACHE_IMAGE        = 'Cache.Image'
+    CACHE_IP           = 'Cache.Ip'
+    CACHE_ROOT         = 'Cache.Root'
+    DOCKER_PIPE        = 'Docker.Pipe'
+    FLEET_MIN_FREE_GB  = 'Disk.MinFreeGB'
+}
+
+# Settings whose value is a table of the owner's own keys, rather than a section of known settings.
+$script:FreeformTables = @('RepoRunners.NamePrefixes')
+
 #region Private helpers
 
-function Get-FleetFile {
+function Get-FleetDefault {
     <#
     .SYNOPSIS
-    The full path of one of the fleet's compose files.
+    A fresh copy of the built-in settings, which assume nothing about any one owner.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    @{
+        GitHub      = @{ Scope = 'Repo'; Owner = ''; Repository = '' }
+        Prefix      = 'runner-fleet'
+        Project     = 'runner-fleet'
+        Runner      = @{
+            Image = ''; Count = 2; NameFormat = '{ComputerName}-runner{N}'; OmitNumberOne = $false
+            Labels = @('nanoserver', 'docker'); Group = ''
+        }
+        Network     = @{ Name = 'runner-fleet'; Subnet = '172.31.250.0/24'; Gateway = '172.31.250.1' }
+        Cache       = @{ Enabled = $false; Image = ''; Ip = '172.31.250.10'; Root = 'C:\ProgramData\RunnerFleet\artifact-cache'; BuildContext = '' }
+        Docker      = @{ Pipe = '\\.\pipe\docker_engine' }
+        Disk        = @{ MinFreeGB = 20 }
+        Compose     = @{ Directory = '{LocalAppData}\RunnerFleet\docker-compose' }
+        HandStarted = @{ NamePattern = ''; ImagePattern = '' }
+        RepoRunners = @{ Count = 2; NamePrefix = '{ComputerName}-{Repository}'; NamePrefixes = @{} }
+    }
+}
+
+function Merge-FleetSetting {
+    <#
+    .SYNOPSIS
+    Copies settings from a configuration file's table over the defaults, recording unknown keys and misplaced values.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Target,
+        [Parameter(Mandatory)][hashtable]$Source,
+        [string]$Path = '',
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$Problem
+    )
+    foreach ($key in $Source.Keys) {
+        $full = $Path ? "$Path.$key" : "$key"
+        if (-not $Target.ContainsKey($key)) {
+            $Problem.Add("unknown setting $full")
+            continue
+        }
+        if ($Target[$key] -is [hashtable] -and $full -notin $script:FreeformTables) {
+            if ($Source[$key] -isnot [hashtable]) { $Problem.Add("$full must be a table (@{ ... })"); continue }
+            Merge-FleetSetting -Target $Target[$key] -Source $Source[$key] -Path $full -Problem $Problem
+        }
+        else {
+            $Target[$key] = $Source[$key]
+        }
+    }
+}
+
+function Find-SecretKey {
+    <#
+    .SYNOPSIS
+    The paths of keys in a configuration table that look like a place for a secret.
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$Name)
-    Join-Path $script:FleetRoot $Name
+    param([hashtable]$Table, [string]$Path = '')
+    foreach ($key in $Table.Keys) {
+        $full = $Path ? "$Path.$key" : "$key"
+        if ("$key" -match 'token|secret|password|credential|\bpat\b') { $full }
+        if ($Table[$key] -is [hashtable]) { Find-SecretKey -Table $Table[$key] -Path $full }
+    }
+}
+
+function Write-FleetSetting {
+    <#
+    .SYNOPSIS
+    Writes one dotted setting (Runner.Image) into an in-memory settings table.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Setting, [Parameter(Mandatory)][string]$Name, $Value)
+    $parts = $Name -split '\.'
+    $table = $Setting
+    for ($i = 0; $i -lt $parts.Count - 1; $i++) { $table = $table[$parts[$i]] }
+    $table[$parts[-1]] = $Value
+}
+
+function Test-InSubnet {
+    <#
+    .SYNOPSIS
+    True when an IPv4 address is inside an IPv4 CIDR subnet.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([string]$Address, [string]$Subnet)
+    $network, $bits = $Subnet -split '/', 2
+    $ip = $null
+    $net = $null
+    $length = 0
+    if (-not [Net.IPAddress]::TryParse($Address, [ref]$ip) -or -not [Net.IPAddress]::TryParse($network, [ref]$net) -or
+        -not [int]::TryParse("$bits", [ref]$length) -or $length -lt 0 -or $length -gt 32 -or
+        $ip.AddressFamily -ne 'InterNetwork' -or $net.AddressFamily -ne 'InterNetwork') { return $false }
+    # Big-endian address bytes to a number. PowerShell gives every binary operator the same precedence, so no -shl here.
+    $toNumber = { param($a) $b = $a.GetAddressBytes(); [Array]::Reverse($b); [BitConverter]::ToUInt32($b, 0) }
+    $mask = [uint64]0
+    for ($i = 0; $i -lt $length; $i++) { $mask += [uint64][math]::Pow(2, 31 - $i) }
+    ([uint64](& $toNumber $ip) -band $mask) -eq ([uint64](& $toNumber $net) -band $mask)
+}
+
+function Expand-FleetToken {
+    <#
+    .SYNOPSIS
+    Replaces {ComputerName}, {LocalAppData}, {Owner} and {Repository} in a setting.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Text, [hashtable]$Token)
+    foreach ($name in $Token.Keys) { $Text = $Text.Replace("{$name}", "$($Token[$name])") }
+    $Text
+}
+
+function Resolve-FleetConfig {
+    <#
+    .SYNOPSIS
+    Builds the effective configuration from the defaults, a file, the environment and overrides, and lists every
+    problem with it instead of stopping at the first.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([string]$Path, [hashtable]$Override = @{}, [string]$ComputerName)
+    $problems = [Collections.Generic.List[string]]::new()
+    $setting = Get-FleetDefault
+    $configDir = (Get-Location).Path
+
+    if (-not $Path) { $Path = $env:RUNNER_FLEET_CONFIG }
+    if ($Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            $problems.Add("the configuration file $Path doesn't exist")
+        }
+        else {
+            $Path = (Resolve-Path -LiteralPath $Path).Path
+            $configDir = Split-Path -Parent $Path
+            try { $file = Import-PowerShellDataFile -LiteralPath $Path }
+            catch { $file = $null; $problems.Add("the configuration file $Path isn't a PowerShell data file: $($_.Exception.Message)") }
+            if ($file) {
+                foreach ($secret in @(Find-SecretKey -Table $file)) {
+                    $problems.Add("$secret looks like a secret. Never store a token in the configuration: the module gets one at run time")
+                }
+                Merge-FleetSetting -Target $setting -Source $file -Problem $problems
+            }
+        }
+    }
+    foreach ($variable in $script:EnvironmentOverrides.Keys) {
+        $value = [Environment]::GetEnvironmentVariable($variable)
+        if (-not [string]::IsNullOrEmpty($value)) { Write-FleetSetting -Setting $setting -Name $script:EnvironmentOverrides[$variable] -Value $value }
+    }
+    foreach ($name in $Override.Keys) {
+        if ($null -ne $Override[$name]) { Write-FleetSetting -Setting $setting -Name $name -Value $Override[$name] }
+    }
+
+    # Types: environment variables and parameters arrive as strings.
+    $gh = $setting.GitHub
+    $runner = $setting.Runner
+    $count = 0
+    if (-not [int]::TryParse("$($runner.Count)", [ref]$count) -or $count -lt 1 -or $count -gt $script:MaxRunners) {
+        $problems.Add("Runner.Count is '$($runner.Count)'; it must be 1 to $script:MaxRunners")
+    }
+    $repoCount = 0
+    if (-not [int]::TryParse("$($setting.RepoRunners.Count)", [ref]$repoCount) -or $repoCount -lt 1 -or $repoCount -gt $script:MaxRunners) {
+        $problems.Add("RepoRunners.Count is '$($setting.RepoRunners.Count)'; it must be 1 to $script:MaxRunners")
+    }
+    $labels = @(if ($runner.Labels -is [string]) { $runner.Labels -split ',' } else { $runner.Labels }) |
+        ForEach-Object { "$_".Trim() } | Where-Object { $_ }
+    $cacheEnabled = $setting.Cache.Enabled
+    if ($cacheEnabled -is [string]) { $cacheEnabled = $cacheEnabled -in 'true', '1', 'yes', '$true' }
+    $omitOne = $runner.OmitNumberOne
+    if ($omitOne -is [string]) { $omitOne = $omitOne -in 'true', '1', 'yes', '$true' }
+    $minFree = 0.0
+    try { $minFree = ConvertTo-MinFreeGB "$($setting.Disk.MinFreeGB)" } catch { $problems.Add("Disk.MinFreeGB: $($_.Exception.Message)") }
+
+    # Values
+    if ($gh.Scope -notin 'Repo', 'Org') { $problems.Add("GitHub.Scope is '$($gh.Scope)'; it must be Repo or Org") }
+    if ($gh.Owner -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,38}$') { $problems.Add("GitHub.Owner '$($gh.Owner)' isn't a GitHub user or organization name") }
+    if ($gh.Scope -eq 'Repo' -and $gh.Repository -notmatch '^[\w.-]+$') { $problems.Add("GitHub.Repository '$($gh.Repository)' is required for Repo scope, and must be a repository name") }
+    if ($gh.Scope -eq 'Org' -and $gh.Repository) { $problems.Add('GitHub.Repository must be empty for Org scope: organization runners serve every repository the runner group allows') }
+    if ($runner.Group -and $gh.Scope -ne 'Org') { $problems.Add('Runner.Group needs Org scope: runner groups belong to organizations') }
+    if ($setting.Prefix -notmatch '^[a-z0-9][a-z0-9_.-]*$') { $problems.Add("Prefix '$($setting.Prefix)' must be lower case letters, digits, '.', '_' or '-'") }
+    if ($setting.Project -notmatch '^[a-z0-9][a-z0-9_-]*$') { $problems.Add("Project '$($setting.Project)' must be lower case letters, digits, '_' or '-'") }
+    elseif (-not $setting.Project.StartsWith($setting.Prefix)) { $problems.Add("Project '$($setting.Project)' must start with Prefix '$($setting.Prefix)'") }
+    if (-not $runner.Image) { $problems.Add('Runner.Image is required: the runner image, built or pulled on this host') }
+    if ($runner.NameFormat -notmatch '\{N\}') { $problems.Add("Runner.NameFormat '$($runner.NameFormat)' must contain {N}, the runner's number") }
+    if (-not $labels) { $problems.Add('Runner.Labels needs at least one label') }
+    foreach ($label in $labels) { if ($label -notmatch '^[\w.-]+$') { $problems.Add("Runner.Labels: '$label' isn't a valid label") } }
+    if ($setting.Network.Name -notmatch '^[\w.-]+$') { $problems.Add("Network.Name '$($setting.Network.Name)' isn't a valid network name") }
+    if ($setting.Network.Subnet -notmatch '^\d{1,3}(\.\d{1,3}){3}/(\d|[12]\d|3[0-2])$' -or -not (Test-InSubnet ($setting.Network.Subnet -split '/')[0] $setting.Network.Subnet)) {
+        $problems.Add("Network.Subnet '$($setting.Network.Subnet)' must be an IPv4 CIDR subnet, for example 172.31.250.0/24")
+    }
+    else {
+        if (-not (Test-InSubnet $setting.Network.Gateway $setting.Network.Subnet)) { $problems.Add("Network.Gateway '$($setting.Network.Gateway)' must be inside $($setting.Network.Subnet)") }
+        if (-not (Test-InSubnet $setting.Cache.Ip $setting.Network.Subnet)) { $problems.Add("Cache.Ip '$($setting.Cache.Ip)' must be inside $($setting.Network.Subnet)") }
+    }
+    if ($cacheEnabled) {
+        if (-not $setting.Cache.Image) { $problems.Add('Cache.Image is required when Cache.Enabled is $true') }
+        if (-not [IO.Path]::IsPathRooted("$($setting.Cache.Root)")) { $problems.Add("Cache.Root '$($setting.Cache.Root)' must be a full path on the host") }
+    }
+    if ($setting.Docker.Pipe -notmatch '^\\\\\.\\pipe\\[\w.-]+$') { $problems.Add("Docker.Pipe '$($setting.Docker.Pipe)' must be a named pipe such as \\.\pipe\docker_engine") }
+    if (-not $setting.Compose.Directory) { $problems.Add('Compose.Directory is required') }
+    if ($setting.RepoRunners.NamePrefixes -isnot [hashtable]) { $problems.Add('RepoRunners.NamePrefixes must be a table of repository name = name prefix') }
+
+    $computer = $ComputerName ? $ComputerName : ($env:COMPUTERNAME ? $env:COMPUTERNAME : [Environment]::MachineName)
+    $token = @{
+        ComputerName = $computer
+        LocalAppData = $env:LOCALAPPDATA
+        Owner        = $gh.Owner
+        Repository   = $gh.Repository
+    }
+    $names = @(foreach ($n in 1..$script:MaxRunners) {
+            $number = if ($n -eq 1 -and $omitOne) { '' } else { "$n" }
+            (Expand-FleetToken $runner.NameFormat $token).Replace('{N}', $number)
+        })
+    foreach ($name in $names) {
+        if ($name -notmatch '^[\w.-]{1,64}$') { $problems.Add("runner name '$name' from Runner.NameFormat must be 1 to 64 letters, digits, '.', '_' or '-'") }
+    }
+    if (@($names | Sort-Object -Unique).Count -ne $names.Count) { $problems.Add("Runner.NameFormat '$($runner.NameFormat)' gives duplicate names: $($names -join ', ')") }
+
+    $target = if ($gh.Scope -eq 'Org') { $gh.Owner } else { "$($gh.Owner)/$($gh.Repository)" }
+    $buildContext = if ($setting.Cache.BuildContext) {
+        [IO.Path]::GetFullPath((Join-Path $configDir $setting.Cache.BuildContext))
+    }
+    $prefixes = @{}
+    if ($setting.RepoRunners.NamePrefixes -is [hashtable]) {
+        foreach ($key in $setting.RepoRunners.NamePrefixes.Keys) { $prefixes["$key"] = Expand-FleetToken "$($setting.RepoRunners.NamePrefixes[$key])" $token }
+    }
+    @{
+        Problem = $problems
+        Config  = [pscustomobject]@{
+            ConfigPath             = $Path
+            Scope                  = $gh.Scope
+            Owner                  = $gh.Owner
+            Repository             = $gh.Repository
+            Target                 = $target
+            Url                    = "https://github.com/$target"
+            Prefix                 = $setting.Prefix
+            Project                = $setting.Project
+            RunnerImage            = $runner.Image
+            RunnerCount            = $count
+            RunnerNames            = $names
+            RunnerLabels           = $labels -join ','
+            RunnerGroup            = "$($runner.Group)"
+            NetworkName            = $setting.Network.Name
+            Subnet                 = $setting.Network.Subnet
+            Gateway                = $setting.Network.Gateway
+            CacheEnabled           = [bool]$cacheEnabled
+            CacheImage             = $setting.Cache.Image
+            CacheIp                = $setting.Cache.Ip
+            CacheRoot              = $setting.Cache.Root
+            CacheBuildContext      = $buildContext
+            DockerPipe             = $setting.Docker.Pipe
+            MinFreeGB              = $minFree
+            ComposeDirectory       = Expand-FleetToken $setting.Compose.Directory $token
+            HandStartedNamePattern = Expand-FleetToken $setting.HandStarted.NamePattern $token
+            HandStartedImagePattern = $setting.HandStarted.ImagePattern
+            RepoRunnerCount        = $repoCount
+            RepoRunnerNamePrefix   = $setting.RepoRunners.NamePrefix
+            RepoRunnerNamePrefixes = $prefixes
+            ComputerName           = $computer
+        }
+    }
 }
 
 function ConvertTo-MinFreeGB {
@@ -55,44 +342,116 @@ function Assert-FleetDiskSpace {
     $disk = Test-FleetDiskSpace -MinFreeGB $MinFreeGB
     if ($disk.Enough) { "Disk: $($disk.Message)" | Out-Host }
     elseif ($SkipDiskCheck) { Write-Warning "Disk: $($disk.Message). $Action anyway (-SkipDiskCheck)." }
-    else { throw "Disk: $($disk.Message). $Action refused. Free space on the host first (never docker prune here), or pass -SkipDiskCheck." }
+    else { throw "Disk: $($disk.Message). $Action refused. Free space on the host first (never docker prune a shared host), or pass -SkipDiskCheck." }
     $disk.MinFreeGB
 }
 
 function Get-RegistrationToken {
     <#
     .SYNOPSIS
-    A short-lived runner registration token for a repository, from the gh CLI.
+    A short-lived runner registration token for a repository (owner/name) or an organization, from -Token or gh.
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$Repo)
-    $token = gh api -X POST "repos/$Repo/actions/runners/registration-token" --jq .token
-    if (-not $token) { throw "could not get a registration token for $Repo" }
-    $token
+    param([Parameter(Mandatory)][string]$Target, [securestring]$Token)
+    if ($Token) { return (ConvertFrom-SecureString -SecureString $Token -AsPlainText) }
+    $endpoint = if ($Target.Contains('/')) { "repos/$Target" } else { "orgs/$Target" }
+    $value = gh api -X POST "$endpoint/actions/runners/registration-token" --jq .token
+    if (-not $value) { throw "could not get a registration token for $Target with gh (it needs admin rights there)" }
+    $value
+}
+
+function Push-FleetEnvironment {
+    <#
+    .SYNOPSIS
+    Sets some environment variables for this process, and returns what they were for Pop-FleetEnvironment.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][hashtable]$Environment)
+    $saved = @{}
+    foreach ($name in $Environment.Keys) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $(if ($null -eq $Environment[$name]) { $null } else { "$($Environment[$name])" }))
+    }
+    $saved
+}
+
+function Pop-FleetEnvironment {
+    <#
+    .SYNOPSIS
+    Puts back the environment variables Push-FleetEnvironment changed, removing those that weren't set.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Saved)
+    foreach ($name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $Saved[$name]) }
+}
+
+function Get-FleetComposeEnvironment {
+    <#
+    .SYNOPSIS
+    The variables compose.yaml reads, from a resolved configuration.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)]$Config)
+    $environment = @{
+        FLEET_PROJECT     = $Config.Project
+        FLEET_NETWORK     = $Config.NetworkName
+        FLEET_SUBNET      = $Config.Subnet
+        FLEET_GATEWAY     = $Config.Gateway
+        CACHE_IP          = $Config.CacheIp
+        CACHE_IMAGE       = $Config.CacheEnabled ? $Config.CacheImage : $null
+        CACHE_ROOT        = $Config.CacheRoot
+        RUNNER_IMAGE      = $Config.RunnerImage
+        RUNNER_REPO       = $Config.Target
+        RUNNER_LABELS     = $Config.RunnerLabels
+        RUNNER_GROUP      = $Config.RunnerGroup
+        DOCKER_PIPE       = $Config.DockerPipe
+        FLEET_MIN_FREE_GB = "$($Config.MinFreeGB)"
+    }
+    for ($n = 1; $n -le $script:MaxRunners; $n++) { $environment["RUNNER_NAME_$n"] = $Config.RunnerNames[$n - 1] }
+    $environment
+}
+
+function Get-ComposeArgument {
+    <#
+    .SYNOPSIS
+    The -f arguments for the fleet's compose files: compose.yaml, plus compose.nocache.yaml without the cache.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)]$Config)
+    $files = @('-f', (Join-Path $script:ComposeDir 'compose.yaml'))
+    if (-not $Config.CacheEnabled) { $files += '-f', (Join-Path $script:ComposeDir 'compose.nocache.yaml') }
+    $files
 }
 
 function Invoke-ComposeUp {
     <#
     .SYNOPSIS
-    Runs compose up --wait for some services with a registration token in the environment, then removes the token.
+    Runs compose up --wait for some services with the compose variables and a registration token set for that call only.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ComposeExe,
-        [Parameter(Mandatory)][string]$ComposeFile,
+        [Parameter(Mandatory)][string[]]$ComposeArgument,
         [Parameter(Mandatory)][string[]]$Service,
-        [Parameter(Mandatory)][string]$Repo
+        [Parameter(Mandatory)][hashtable]$Environment,
+        [Parameter(Mandatory)][string]$Target,
+        [securestring]$Token
     )
-    $env:RUNNER_TOKEN = Get-RegistrationToken -Repo $Repo
+    $Environment = $Environment.Clone()
+    $Environment.RUNNER_TOKEN = Get-RegistrationToken -Target $Target -Token $Token
+    $saved = Push-FleetEnvironment -Environment $Environment
     try {
-        & $ComposeExe -f $ComposeFile up -d --wait @Service | Out-Host
+        & $ComposeExe @ComposeArgument up -d --wait @Service | Out-Host
         if ($LASTEXITCODE) { throw "compose up failed: $LASTEXITCODE" }
+        & $ComposeExe @ComposeArgument ps | Out-Host
     }
     finally {
-        Remove-Item Env:RUNNER_TOKEN -ErrorAction SilentlyContinue
+        Pop-FleetEnvironment -Saved $saved
     }
-    & $ComposeExe -f $ComposeFile ps | Out-Host
 }
 
 function Assert-ImagePresent {
@@ -111,11 +470,12 @@ function Assert-ImagePresent {
 function Get-RunnerContainer {
     <#
     .SYNOPSIS
-    The running runner containers Stop-ActionRunner selects, with each one's registration name and repository.
+    The running runner containers Stop-ActionRunner selects, with each one's registration name and GitHub target.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
-    param([string]$NamePattern, [string]$ImagePattern, [bool]$IncludeFleet, [string[]]$Container, [string]$DefaultRepo)
+    param([string]$NamePattern, [string]$ImagePattern, [bool]$IncludeFleet, [string[]]$Container, [string]$DefaultTarget,
+        [string]$Prefix)
     $lines = docker ps --format '{{.Names}}|{{.Image}}|{{.Label "com.docker.compose.project"}}'
     if ($LASTEXITCODE) { throw "docker ps failed: $LASTEXITCODE" }
     foreach ($line in $lines) {
@@ -123,28 +483,38 @@ function Get-RunnerContainer {
         if ($Container) {
             if ($Container -notcontains $name) { continue }
         }
-        elseif (-not ($image -like $ImagePattern -or $name -like $NamePattern) -or ($project -and -not $IncludeFleet)) {
+        elseif (-not (($ImagePattern -and $image -like $ImagePattern) -or ($NamePattern -and $name -like $NamePattern)) -or ($project -and -not $IncludeFleet)) {
+            continue
+        }
+        # Compose containers are the module's only if their project has the configured prefix.
+        if ($project -and -not $project.StartsWith($Prefix)) {
+            Write-Warning "skipping ${name}: its compose project $project doesn't start with the configured prefix $Prefix"
+            continue
+        }
+        if (-not $project -and $Container -and -not ($NamePattern -and $name -like $NamePattern)) {
+            Write-Warning "skipping ${name}: it isn't a compose container with the prefix $Prefix, nor matches HandStarted.NamePattern"
             continue
         }
         $envVars = docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $name
         $runnerName = ($envVars | Where-Object { $_ -like 'RUNNER_NAME=*' } | Select-Object -First 1) -replace '^RUNNER_NAME=', ''
         $url = ($envVars | Where-Object { $_ -like 'RUNNER_URL=*' } | Select-Object -First 1) -replace '^RUNNER_URL=', ''
-        $runnerRepo = if ($url -match '^https://github\.com/([^/]+/[^/]+?)/?$') { $Matches[1] } else { $DefaultRepo }
-        [pscustomobject]@{ Container = $name; Image = $image; RunnerName = $runnerName ? $runnerName : $name; Repo = $runnerRepo }
+        $runnerTarget = if ($url -match '^https://github\.com/([^/]+(?:/[^/]+?)?)/?$') { $Matches[1] } else { $DefaultTarget }
+        [pscustomobject]@{ Container = $name; Image = $image; RunnerName = $runnerName ? $runnerName : $name; Repo = $runnerTarget }
     }
 }
 
 function Get-RunnerBusyMap {
     <#
     .SYNOPSIS
-    "repository/registration name" -> busy, for every runner GitHub knows in those repositories.
+    "target/registration name" -> busy, for every runner GitHub knows in those repositories or organizations.
     #>
     [CmdletBinding()]
     [OutputType([hashtable])]
     param([string[]]$Repo)
     $map = @{}
     foreach ($one in $Repo) {
-        $json = gh api "repos/$one/actions/runners" --paginate --jq '.runners[] | {name, busy}'
+        $endpoint = if ($one.Contains('/')) { "repos/$one" } else { "orgs/$one" }
+        $json = gh api "$endpoint/actions/runners" --paginate --jq '.runners[] | {name, busy}'
         if ($LASTEXITCODE) { throw "listing the runners of $one failed: $LASTEXITCODE" }
         foreach ($line in $json) { $r = $line | ConvertFrom-Json; $map["$one/$($r.name)"] = [bool]$r.busy }
     }
@@ -153,28 +523,83 @@ function Get-RunnerBusyMap {
 
 #endregion
 
+function Get-FleetConfig {
+    <#
+    .SYNOPSIS
+    Reads, merges and validates the fleet's configuration, and returns the effective settings.
+    .DESCRIPTION
+    Settings come from, lowest precedence first: the module's built-in defaults; the configuration file (-Path, else
+    $env:RUNNER_FLEET_CONFIG); environment variables such as RUNNER_IMAGE or FLEET_SUBNET; then -Override. Every
+    problem is reported at once, and any problem throws. A key that looks like a secret (Token, Password ...) is a
+    problem: tokens are only ever fetched at run time. README.md in the module's folder documents the schema.
+    .PARAMETER Path
+    The configuration file, a PowerShell data file (.psd1).
+    .PARAMETER Override
+    Settings that win over everything else, by dotted name: @{ 'Runner.Count' = 2 }.
+    .PARAMETER ComputerName
+    The value of {ComputerName} in names and patterns. Defaults to this computer's name.
+    .EXAMPLE
+    Get-FleetConfig -Path ./ci/runner-fleet/fleet.psd1
+    .EXAMPLE
+    Get-FleetConfig -Path ./fleet.psd1 -Override @{ 'Runner.Count' = 1 } | Select-Object RunnerNames
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([string]$Path, [hashtable]$Override = @{}, [string]$ComputerName)
+    $resolved = Resolve-FleetConfig -Path $Path -Override $Override -ComputerName $ComputerName
+    if ($resolved.Problem.Count) {
+        throw "the fleet configuration$(if ($resolved.Config.ConfigPath) { " in $($resolved.Config.ConfigPath)" }) has $($resolved.Problem.Count) problem(s):`n- $($resolved.Problem -join "`n- ")"
+    }
+    $resolved.Config
+}
+
+function Test-FleetConfig {
+    <#
+    .SYNOPSIS
+    Checks a fleet configuration and returns whether it is valid, with every problem found.
+    .DESCRIPTION
+    The same checks as Get-FleetConfig, without throwing: Valid is $true or $false, and Problems lists what to fix.
+    .PARAMETER Path
+    The configuration file, a PowerShell data file (.psd1).
+    .PARAMETER Override
+    Settings that win over everything else, by dotted name.
+    .EXAMPLE
+    Test-FleetConfig -Path ./fleet.psd1
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([string]$Path, [hashtable]$Override = @{})
+    $resolved = Resolve-FleetConfig -Path $Path -Override $Override
+    [pscustomobject]@{ Valid = -not $resolved.Problem.Count; Problems = @($resolved.Problem); Config = $resolved.Config }
+}
+
 function Install-Compose {
     <#
     .SYNOPSIS
     Downloads the pinned standalone docker compose binary, checks its SHA-256, and returns its path.
     .DESCRIPTION
-    Neither the host nor the runner image has the Compose plugin (ADR 0015). This fetches
-    docker-compose-windows-x86_64.exe for the pinned version into -Destination\<version>\, verifies it against the
-    pinned SHA-256, and reuses it on later runs. A file that fails the check is deleted.
+    Windows hosts often have no Compose plugin. This fetches docker-compose-windows-x86_64.exe for the pinned
+    version into -Destination\<version>\, verifies it against the pinned SHA-256, and reuses it on later runs. A file
+    that fails the check is deleted.
     .PARAMETER Destination
-    The folder to keep downloaded versions in.
+    The folder to keep downloaded versions in. Defaults to Compose.Directory from -ConfigPath, else
+    %LOCALAPPDATA%\RunnerFleet\docker-compose.
+    .PARAMETER ConfigPath
+    The fleet's configuration file.
     .EXAMPLE
     $compose = Install-Compose
     & $compose version
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param(
-        [string]$Destination = (Join-Path $env:LOCALAPPDATA 'windows-nano-demos\docker-compose')
-    )
+    param([string]$Destination, [string]$ConfigPath)
+    if (-not $Destination) {
+        $Destination = if ($ConfigPath -or $env:RUNNER_FLEET_CONFIG) { (Get-FleetConfig -Path $ConfigPath).ComposeDirectory }
+        else { Join-Path $env:LOCALAPPDATA 'RunnerFleet\docker-compose' }
+    }
     $dir = Join-Path $Destination $script:ComposeVersion
     $exe = Join-Path $dir 'docker-compose.exe'
-    $pinned = { param([string]$Path) (Test-Path $Path) -and (Get-FileHash $Path -Algorithm SHA256).Hash -eq $script:ComposeSha256 }
+    $pinned = { param([string]$File) (Test-Path $File) -and (Get-FileHash $File -Algorithm SHA256).Hash -eq $script:ComposeSha256 }
     if (-not (& $pinned $exe)) {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $partial = "$exe.download"
@@ -196,7 +621,7 @@ function Test-FleetDiskSpace {
     Measures the free space on the drive that holds Docker's data root, and says whether it meets the fleet's minimum.
     .DESCRIPTION
     Runs on the host. It asks docker info for DockerRootDir (C:\ProgramData\docker by default), and reads the free
-    space of that drive, where images, build cache, containers and volumes all live (ADR 0021).
+    space of that drive, where images, build cache, containers and volumes all live.
 
     Returns one object: DockerRootDir, Drive, FreeGB, MinFreeGB, Enough and Message. Free space equal to the minimum
     is enough. A minimum of 0 turns the check off. It throws when docker isn't reachable or the minimum isn't a
@@ -246,74 +671,90 @@ function Test-FleetDiskSpace {
 function Start-RunnerFleet {
     <#
     .SYNOPSIS
-    Starts the runner fleet: the artifact cache and the self-hosted runners under docker compose.
+    Starts the runner fleet: the self-hosted runners, and the artifact cache if configured, under docker compose.
     .DESCRIPTION
-    Installs the pinned docker compose binary, refuses to start while hand-started runner containers that use the
-    same registration names are still running (stop them with Stop-ActionRunner), refuses to start when Docker's
-    data-root drive has less than -MinFreeGB free (unless -SkipDiskCheck), creates the cache's host folders, gets a
-    registration token with the gh CLI, and runs compose up --wait. The runners register with --replace, so they
-    take over the names of the runners they replace, and get the minimum as FLEET_MIN_FREE_GB for their job hook.
+    Reads the configuration (Get-FleetConfig), installs the pinned docker compose binary, refuses to start while
+    hand-started containers with the same registration names are running (stop them with Stop-ActionRunner),
+    refuses to start when Docker's data-root drive has less than the minimum free space (unless -SkipDiskCheck),
+    creates the cache's host folders, gets a registration token at run time, and runs compose up --wait. The runners
+    register with --replace, so they take over the names of the runners they replace, and get the minimum as
+    FLEET_MIN_FREE_GB for their job-started hook. The token is set for the compose call only, and never stored.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
     .PARAMETER Repo
-    The repository the runners serve.
+    Overrides the configuration's repository (owner/name), for repository runners.
     .PARAMETER Count
-    How many runners to start, runner1 up.
+    Overrides Runner.Count: how many runners to start, runner1 up.
     .PARAMETER NamePrefix
-    Registration names are <prefix>-nano, <prefix>-nano2 ...
+    The value of {ComputerName} in Runner.NameFormat. Defaults to this computer's name.
     .PARAMETER RunnerImage
-    The runner image, already on this host.
+    Overrides Runner.Image.
     .PARAMETER CacheImage
-    The artifact cache image, already on this host.
+    Overrides Cache.Image.
     .PARAMETER CacheRoot
-    The host folder that keeps the cache's files and CA.
+    Overrides Cache.Root.
     .PARAMETER ComposeExe
     A docker compose binary. Defaults to Install-Compose's.
     .PARAMETER MinFreeGB
-    Least free GB on Docker's data-root drive. Defaults to FLEET_MIN_FREE_GB, else 20.
+    Overrides Disk.MinFreeGB: the least free GB on Docker's data-root drive.
     .PARAMETER SkipDiskCheck
-    Start even when the drive is below -MinFreeGB. The runners' job hook still checks before each job.
+    Start even when the drive is below the minimum. The runners' job hook still checks before each job.
+    .PARAMETER RegistrationToken
+    A registration token to use instead of asking gh for one. Never written anywhere.
     .EXAMPLE
-    Start-RunnerFleet
+    Start-RunnerFleet -ConfigPath ./fleet.psd1
     .EXAMPLE
-    Start-RunnerFleet -Count 2 -RunnerImage windows-nano-gh-runner:2025 -WhatIf
+    Start-RunnerFleet -ConfigPath ./fleet.psd1 -Count 2 -WhatIf
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
-        [string]$Repo = 'zippy1981/windows-nano-demos',
-        [ValidateRange(1, 5)][int]$Count = 5,
-        [string]$NamePrefix = $env:COMPUTERNAME,
-        [string]$RunnerImage = 'windows-nano-gh-runner:2022',
-        [string]$CacheImage = 'windows-nano-artifact-cache:2025',
-        [string]$CacheRoot = 'C:\ProgramData\windows-nano-demos\artifact-cache',
+        [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repo,
+        [ValidateRange(1, 5)][int]$Count,
+        [string]$NamePrefix,
+        [string]$RunnerImage,
+        [string]$CacheImage,
+        [string]$CacheRoot,
         [string]$ComposeExe,
-        [string]$MinFreeGB = $env:FLEET_MIN_FREE_GB,
-        [switch]$SkipDiskCheck
+        [string]$MinFreeGB,
+        [switch]$SkipDiskCheck,
+        [securestring]$RegistrationToken,
+        [string]$ConfigPath
     )
-    if (-not $ComposeExe) { $ComposeExe = Install-Compose }
-    $composeFile = Get-FleetFile 'compose.yaml'
-    $services = @('artifact-cache') + (1..$Count | ForEach-Object { "runner$_" })
+    $override = @{
+        'Runner.Image'   = $RunnerImage ? $RunnerImage : $null
+        'Runner.Count'   = $Count ? $Count : $null
+        'Cache.Image'    = $CacheImage ? $CacheImage : $null
+        'Cache.Root'     = $CacheRoot ? $CacheRoot : $null
+        'Disk.MinFreeGB' = $MinFreeGB ? $MinFreeGB : $null
+    }
+    if ($Repo) {
+        $override['GitHub.Scope'] = 'Repo'
+        $override['GitHub.Owner'], $override['GitHub.Repository'] = $Repo -split '/', 2
+    }
+    $config = Get-FleetConfig -Path $ConfigPath -Override $override -ComputerName $NamePrefix
+    if (-not $ComposeExe) { $ComposeExe = Install-Compose -Destination $config.ComposeDirectory }
+    $composeArgs = Get-ComposeArgument $config
+    $runners = 1..$config.RunnerCount | ForEach-Object { "runner$_" }
+    $services = @(if ($config.CacheEnabled) { 'artifact-cache' }) + $runners
 
     # Two runners with one registration name would take each other's jobs and registration.
-    $names = 1..5 | ForEach-Object { if ($_ -eq 1) { "$NamePrefix-nano" } else { "$NamePrefix-nano$_" } }
     $running = docker ps --format '{{.Names}}|{{.Label "com.docker.compose.project"}}' | ForEach-Object {
         $name, $project = $_ -split '\|', 2
-        if (-not $project -and $names -contains $name) { $name }
+        if (-not $project -and $config.RunnerNames -contains $name) { $name }
     }
     if ($running) { throw "old runner containers are still running: $($running -join ', '). Stop them first with Stop-ActionRunner." }
 
-    Assert-ImagePresent -Image $RunnerImage, $CacheImage
-    $min = Assert-FleetDiskSpace -MinFreeGB $MinFreeGB -SkipDiskCheck:$SkipDiskCheck -Action 'Starting the fleet'
+    Assert-ImagePresent -Image (@($config.RunnerImage) + @(if ($config.CacheEnabled) { $config.CacheImage }))
+    $null = Assert-FleetDiskSpace -MinFreeGB "$($config.MinFreeGB)" -SkipDiskCheck:$SkipDiskCheck -Action 'Starting the fleet'
 
-    $env:FLEET_MIN_FREE_GB = "$min"
-    $env:RUNNER_REPO = $Repo
-    $env:RUNNER_NAME_PREFIX = $NamePrefix
-    $env:RUNNER_IMAGE = $RunnerImage
-    $env:CACHE_IMAGE = $CacheImage
-    $env:CACHE_ROOT = $CacheRoot
+    $names = $config.RunnerNames[0..($config.RunnerCount - 1)]
+    if (-not $PSCmdlet.ShouldProcess("$($services -join ', ') of $($config.Project) as $($names -join ', ') for $($config.Url)", 'compose up')) { return }
 
-    if (-not $PSCmdlet.ShouldProcess("$($services -join ', ') from $composeFile", 'compose up')) { return }
-
-    New-Item -ItemType Directory -Force (Join-Path $CacheRoot 'cache'), (Join-Path $CacheRoot 'caddy-data') | Out-Null
-    Invoke-ComposeUp -ComposeExe $ComposeExe -ComposeFile $composeFile -Service $services -Repo $Repo
+    if ($config.CacheEnabled) {
+        New-Item -ItemType Directory -Force (Join-Path $config.CacheRoot 'cache'), (Join-Path $config.CacheRoot 'caddy-data') | Out-Null
+    }
+    Invoke-ComposeUp -ComposeExe $ComposeExe -ComposeArgument $composeArgs -Service $services `
+        -Environment (Get-FleetComposeEnvironment $config) -Target $config.Target -Token $RegistrationToken
 }
 
 function Start-RepoRunner {
@@ -321,78 +762,104 @@ function Start-RepoRunner {
     .SYNOPSIS
     Starts self-hosted runners for another repository, on the runner fleet's network and artifact cache.
     .DESCRIPTION
-    A runner on a personal account serves exactly one repository, so the fleet's runners can't also take another
-    repository's jobs. This starts a separate compose project from compose.runners.yaml, one per repository, whose
-    runners join the fleet's network (Start-RunnerFleet must have started it) and get the cache's address. It gets a
-    registration token with the gh CLI and runs compose up --wait. The runners register with --replace. Like
-    Start-RunnerFleet, it refuses to start below -MinFreeGB free on Docker's data-root drive, unless -SkipDiskCheck.
+    A runner registered to a repository serves only that repository. This starts a separate compose project from
+    compose.runners.yaml, one per repository, whose runners join the fleet's network (Start-RunnerFleet must have
+    started it) and get the cache's address. The project is named after the repository, with the configured Prefix
+    added if it doesn't already start with it. It gets a registration token at run time and runs compose up --wait.
+    The runners register with --replace. Like Start-RunnerFleet, it refuses to start below the minimum free space on
+    Docker's data-root drive, unless -SkipDiskCheck.
     .PARAMETER Repo
     The repository, owner/name.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
     .PARAMETER Count
-    How many runners, 1 to 5.
+    How many runners, 1 to 5. Defaults to RepoRunners.Count.
     .PARAMETER Project
-    The compose project. Defaults to the repository's name, for example windows-nano-baseimages.
+    The compose project. Defaults to the repository's name, with the configured Prefix.
     .PARAMETER NamePrefix
-    Registration names are this plus 1, 2 ... Defaults to <COMPUTERNAME>-base for windows-nano-baseimages, and
-    <COMPUTERNAME>-<repository name> otherwise.
+    Registration names are this plus 1, 2 ... Defaults to RepoRunners.NamePrefixes[<repository>], else
+    RepoRunners.NamePrefix.
     .PARAMETER RunnerImage
-    The runner image, already on this host.
+    Overrides Runner.Image.
     .PARAMETER Network
-    The fleet's network.
+    Overrides Network.Name: the fleet's network.
     .PARAMETER CacheIp
-    The artifact cache's fixed address.
+    Overrides Cache.Ip: the artifact cache's fixed address.
     .PARAMETER ComposeExe
     A docker compose binary. Defaults to Install-Compose's.
     .PARAMETER MinFreeGB
-    Least free GB on Docker's data-root drive. Defaults to FLEET_MIN_FREE_GB, else 20.
+    Overrides Disk.MinFreeGB.
     .PARAMETER SkipDiskCheck
-    Start even when the drive is below -MinFreeGB.
+    Start even when the drive is below the minimum.
+    .PARAMETER RegistrationToken
+    A registration token for -Repo to use instead of asking gh for one. Never written anywhere.
     .EXAMPLE
-    Start-RepoRunner -Repo zippy1981/windows-nano-baseimages
+    Start-RepoRunner -ConfigPath ./fleet.psd1 -Repo octo-org/octo-repo
     .EXAMPLE
-    Start-RepoRunner -Repo zippy1981/windows-nano-baseimages -Count 3 -WhatIf
+    Start-RepoRunner -ConfigPath ./fleet.psd1 -Repo octo-org/octo-repo -Count 3 -WhatIf
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [Alias('Start-RepoRunners')]
     param(
         [Parameter(Mandatory)][ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repo,
-        [ValidateRange(1, 5)][int]$Count = 2,
+        [ValidateRange(1, 5)][int]$Count,
         [string]$Project,
         [string]$NamePrefix,
-        [string]$RunnerImage = 'windows-nano-gh-runner:2022',
-        [string]$Network = 'windows-nano-ci',
-        [string]$CacheIp = '172.31.250.10',
+        [string]$RunnerImage,
+        [string]$Network,
+        [string]$CacheIp,
         [string]$ComposeExe,
-        [string]$MinFreeGB = $env:FLEET_MIN_FREE_GB,
-        [switch]$SkipDiskCheck
+        [string]$MinFreeGB,
+        [switch]$SkipDiskCheck,
+        [securestring]$RegistrationToken,
+        [string]$ConfigPath
     )
-    $repoName = ($Repo -split '/')[1]
-    if ($repoName -eq 'windows-nano-demos') { throw 'windows-nano-demos has the fleet itself: use Start-RunnerFleet' }
-    if (-not $Project) { $Project = $repoName.ToLowerInvariant() }
-    if ($Project -eq 'windows-nano-ci') { throw 'windows-nano-ci is the fleet''s project; pick another -Project' }
-    if (-not $NamePrefix) {
-        $NamePrefix = if ($repoName -eq 'windows-nano-baseimages') { "$env:COMPUTERNAME-base" } else { "$env:COMPUTERNAME-$repoName" }
+    $config = Get-FleetConfig -Path $ConfigPath -Override @{
+        'Runner.Image'   = $RunnerImage ? $RunnerImage : $null
+        'Network.Name'   = $Network ? $Network : $null
+        'Cache.Ip'       = $CacheIp ? $CacheIp : $null
+        'Disk.MinFreeGB' = $MinFreeGB ? $MinFreeGB : $null
     }
-    if (-not $ComposeExe) { $ComposeExe = Install-Compose }
-    $composeFile = Get-FleetFile 'compose.runners.yaml'
+    if ($config.Scope -eq 'Repo' -and $Repo -eq $config.Target) { throw "$Repo has the fleet itself: use Start-RunnerFleet" }
+    $repoName = ($Repo -split '/')[1]
+    if (-not $Project) {
+        $lower = $repoName.ToLowerInvariant()
+        $Project = $lower.StartsWith($config.Prefix) ? $lower : "$($config.Prefix)$lower"
+    }
+    if ($Project -eq $config.Project) { throw "$Project is the fleet's project; pick another -Project" }
+    if ($Project -notmatch '^[a-z0-9][a-z0-9_-]*$' -or -not $Project.StartsWith($config.Prefix)) {
+        throw "project $Project must be lower case letters, digits, '_' or '-', and start with the configured prefix $($config.Prefix)"
+    }
+    if (-not $NamePrefix) {
+        $NamePrefix = if ($config.RepoRunnerNamePrefixes.ContainsKey($repoName)) { $config.RepoRunnerNamePrefixes[$repoName] }
+        else { Expand-FleetToken $config.RepoRunnerNamePrefix @{ ComputerName = $config.ComputerName; Owner = ($Repo -split '/')[0]; Repository = $repoName } }
+    }
+    if (-not $Count) { $Count = $config.RepoRunnerCount }
+    if (-not $ComposeExe) { $ComposeExe = Install-Compose -Destination $config.ComposeDirectory }
+    $composeArgs = @('-f', (Join-Path $script:ComposeDir 'compose.runners.yaml'))
     $services = 1..$Count | ForEach-Object { "runner$_" }
 
-    docker network inspect $Network *> $null
-    if ($LASTEXITCODE) { throw "network $Network doesn't exist: start the fleet first with Start-RunnerFleet" }
-    Assert-ImagePresent -Image $RunnerImage
-    $min = Assert-FleetDiskSpace -MinFreeGB $MinFreeGB -SkipDiskCheck:$SkipDiskCheck -Action "Starting $Repo's runners"
-
-    $env:FLEET_MIN_FREE_GB = "$min"
-    $env:FLEET_PROJECT = $Project
-    $env:FLEET_NETWORK = $Network
-    $env:CACHE_IP = $CacheIp
-    $env:RUNNER_REPO = $Repo
-    $env:RUNNER_NAME_PREFIX = $NamePrefix
-    $env:RUNNER_IMAGE = $RunnerImage
+    docker network inspect $config.NetworkName *> $null
+    if ($LASTEXITCODE) { throw "network $($config.NetworkName) doesn't exist: start the fleet first with Start-RunnerFleet" }
+    Assert-ImagePresent -Image $config.RunnerImage
+    $min = Assert-FleetDiskSpace -MinFreeGB "$($config.MinFreeGB)" -SkipDiskCheck:$SkipDiskCheck -Action "Starting $Repo's runners"
 
     $names = $services | ForEach-Object { "$NamePrefix$($_ -replace '^runner')" }
     if (-not $PSCmdlet.ShouldProcess("$($names -join ', ') for $Repo (project $Project)", 'compose up')) { return }
-    Invoke-ComposeUp -ComposeExe $ComposeExe -ComposeFile $composeFile -Service $services -Repo $Repo
+    $environment = @{
+        FLEET_PROJECT      = $Project
+        FLEET_NETWORK      = $config.NetworkName
+        CACHE_IP           = $config.CacheIp
+        RUNNER_REPO        = $Repo
+        RUNNER_NAME_PREFIX = $NamePrefix
+        RUNNER_IMAGE       = $config.RunnerImage
+        RUNNER_LABELS      = $config.RunnerLabels
+        RUNNER_GROUP       = ''
+        DOCKER_PIPE        = $config.DockerPipe
+        FLEET_MIN_FREE_GB  = "$min"
+    }
+    Invoke-ComposeUp -ComposeExe $ComposeExe -ComposeArgument $composeArgs -Service $services -Environment $environment `
+        -Target $Repo -Token $RegistrationToken
 }
 
 function Stop-ActionRunner {
@@ -400,23 +867,26 @@ function Stop-ActionRunner {
     .SYNOPSIS
     Drains and stops the GitHub Actions runner containers running on this host.
     .DESCRIPTION
-    Selects running containers whose image matches -ImagePattern, or whose name matches -NamePattern. Containers
-    that belong to a Compose project (the runner fleet) are skipped unless -IncludeFleet. -Container instead selects
-    exactly the named containers, fleet or not (Set-RunnerCount uses it).
+    Selects running containers whose image matches -ImagePattern, or whose name matches -NamePattern (both default to
+    HandStarted in the configuration). Compose containers are skipped unless -IncludeFleet. -Container instead
+    selects exactly the named containers. Either way, a compose container whose project doesn't start with the
+    configured Prefix is never touched.
 
-    For each one it reads the runner's registration name (RUNNER_NAME, or the container name) and repository
-    (RUNNER_URL, or -Repo), and stops the container with docker stop once GitHub reports that runner idle in that
-    repository, so no job is cut off. Runners GitHub doesn't know count as idle. Runners still busy after
-    -DrainMinutes are left running, and it throws, unless -Force, which stops them anyway.
+    For each one it reads the runner's registration name (RUNNER_NAME, or the container name) and its repository or
+    organization (RUNNER_URL, or -Repo), and stops the container with docker stop once GitHub reports that runner
+    idle, so no job is cut off. Runners GitHub doesn't know count as idle. Runners still busy after -DrainMinutes are
+    left running, and it throws, unless -Force, which stops them anyway.
 
     Containers are only stopped, not removed, so a rollback can inspect them. -Remove deletes them as well.
     Run it on the host, never from a workflow job: a job would stop its own runner.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
     .PARAMETER Repo
-    The repository of runners whose RUNNER_URL doesn't say.
+    The repository (owner/name) or organization of runners whose RUNNER_URL doesn't say. Defaults to the configuration's.
     .PARAMETER NamePattern
-    Container names to select.
+    Container names to select. Defaults to HandStarted.NamePattern.
     .PARAMETER ImagePattern
-    Images to select.
+    Images to select. Defaults to HandStarted.ImagePattern.
     .PARAMETER Container
     Exactly these containers, instead of selecting by -NamePattern and -ImagePattern.
     .PARAMETER DrainMinutes
@@ -426,30 +896,36 @@ function Stop-ActionRunner {
     .PARAMETER StopTimeoutSeconds
     docker stop's timeout.
     .PARAMETER IncludeFleet
-    Also select compose containers.
+    Also select compose containers (only those with the configured prefix).
     .PARAMETER Force
     Stop runners still busy after -DrainMinutes.
     .PARAMETER Remove
     Remove the containers after stopping them.
     .EXAMPLE
-    Stop-ActionRunner -WhatIf
+    Stop-ActionRunner -ConfigPath ./fleet.psd1 -WhatIf
     .EXAMPLE
-    Stop-ActionRunner -Container windows-nano-ci-runner5-1
+    Stop-ActionRunner -ConfigPath ./fleet.psd1 -Container runner-fleet-runner5-1
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [Alias('Stop-ActionRunners')]
     param(
-        [string]$Repo = 'zippy1981/windows-nano-demos',
-        [string]$NamePattern = "$env:COMPUTERNAME-nano*",
-        [string]$ImagePattern = '*windows-nano-gh-runner*',
+        [string]$Repo,
+        [string]$NamePattern,
+        [string]$ImagePattern,
         [string[]]$Container,
         [ValidateRange(0, 720)][int]$DrainMinutes = 60,
         [ValidateRange(1, 300)][int]$PollSeconds = 15,
         [ValidateRange(1, 600)][int]$StopTimeoutSeconds = 60,
         [switch]$IncludeFleet,
         [switch]$Force,
-        [switch]$Remove
+        [switch]$Remove,
+        [string]$ConfigPath
     )
+    $config = Get-FleetConfig -Path $ConfigPath
+    if (-not $Repo) { $Repo = $config.Target }
+    if (-not $PSBoundParameters.ContainsKey('NamePattern')) { $NamePattern = $config.HandStartedNamePattern }
+    if (-not $PSBoundParameters.ContainsKey('ImagePattern')) { $ImagePattern = $config.HandStartedImagePattern }
+
     # A script block, not a nested function, so ShouldProcess is this function's own (-WhatIf, -Confirm).
     $stopOne = {
         param($Target, [string]$Note, [int]$Timeout, [bool]$AlsoRemove)
@@ -467,13 +943,15 @@ function Stop-ActionRunner {
         [pscustomobject]@{ Container = $Target.Container; RunnerName = $Target.RunnerName; Result = "$result$Note" }
     }
 
-    $pending = [Collections.Generic.List[object]]@(Get-RunnerContainer $NamePattern $ImagePattern $IncludeFleet.IsPresent $Container $Repo)
+    $selected = Get-RunnerContainer -NamePattern $NamePattern -ImagePattern $ImagePattern -IncludeFleet $IncludeFleet.IsPresent `
+        -Container $Container -DefaultTarget $Repo -Prefix $config.Prefix
+    $pending = [Collections.Generic.List[object]]@($selected)
     if (-not $pending.Count) {
         'No runner containers are running.' | Out-Host
         return
     }
     $notRunning = $Container | Where-Object { $pending.Container -notcontains $_ }
-    if ($notRunning) { "Not running, so nothing to stop: $($notRunning -join ', ')" | Out-Host }
+    if ($notRunning) { "Not stopped, as not running or not the module's: $($notRunning -join ', ')" | Out-Host }
     "Runner containers to stop: $($pending.Container -join ', ')" | Out-Host
 
     $deadline = (Get-Date).AddMinutes($DrainMinutes)
@@ -505,33 +983,35 @@ function Set-RunnerCount {
     .SYNOPSIS
     Scales the compose runner projects up or down, for example to one runner each while the host is needed.
     .DESCRIPTION
-    For each project (the fleet, windows-nano-ci, and the per-repository projects Start-RepoRunner starts), keeps
-    runner1 to runner<Count> running and stops the rest:
+    For each project with the configured Prefix (the fleet, and the per-repository projects Start-RepoRunner
+    starts), keeps runner1 to runner<Count> running and stops the rest:
 
     - Runners above -Count are stopped with Stop-ActionRunner -Container, which waits until GitHub reports each one
       idle, so no job is cut off (-DrainMinutes, -Force).
     - Stopped runners at or below -Count are started again with docker start. They are still registered with
-      GitHub, so no token is needed. Starting is refused when Docker's data-root drive has less than -MinFreeGB
-      free, unless -SkipDiskCheck. Stopping never checks.
+      GitHub, so no token is needed. Starting is refused when Docker's data-root drive has less than the minimum
+      free space, unless -SkipDiskCheck. Stopping never checks.
 
     A runner the project never created can't be started here, because registering it needs a token: it names the
-    start function to run instead. The artifact cache is never touched.
+    start function to run instead. The artifact cache, and every project without the prefix, is never touched.
     .PARAMETER Count
     How many runners each project keeps running.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
     .PARAMETER Project
-    Compose projects to scale. Defaults to every project on this host that has runner services.
+    Compose projects to scale. Defaults to every project on this host with the prefix and runner services.
     .PARAMETER DrainMinutes
     How long to wait for busy runners before stopping them.
     .PARAMETER Force
     Stop runners still busy after -DrainMinutes.
     .PARAMETER MinFreeGB
-    Least free GB on Docker's data-root drive before starting runners. Defaults to FLEET_MIN_FREE_GB, else 20.
+    Overrides Disk.MinFreeGB for starting runners.
     .PARAMETER SkipDiskCheck
-    Start runners even when the drive is below -MinFreeGB.
+    Start runners even when the drive is below the minimum.
     .EXAMPLE
-    Set-RunnerCount -Count 1 -WhatIf
+    Set-RunnerCount -ConfigPath ./fleet.psd1 -Count 1 -WhatIf
     .EXAMPLE
-    Set-RunnerCount -Count 2 -Project windows-nano-ci
+    Set-RunnerCount -ConfigPath ./fleet.psd1 -Count 2 -Project runner-fleet
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -539,22 +1019,27 @@ function Set-RunnerCount {
         [string[]]$Project,
         [ValidateRange(0, 720)][int]$DrainMinutes = 60,
         [switch]$Force,
-        [string]$MinFreeGB = $env:FLEET_MIN_FREE_GB,
-        [switch]$SkipDiskCheck
+        [string]$MinFreeGB,
+        [switch]$SkipDiskCheck,
+        [string]$ConfigPath
     )
-    # Every compose runner container, running or stopped: project, service (runner<N>), name and state.
+    $config = Get-FleetConfig -Path $ConfigPath -Override @{ 'Disk.MinFreeGB' = $MinFreeGB ? $MinFreeGB : $null }
+    $outside = @($Project | Where-Object { $_ -and -not $_.StartsWith($config.Prefix) })
+    if ($outside) { throw "$($outside -join ', ') don't start with the configured prefix $($config.Prefix), so they aren't this fleet's" }
+
+    # Every compose runner container with the prefix, running or stopped: project, service (runner<N>), name and state.
     $lines = docker ps -a --filter 'label=com.docker.compose.service' `
         --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Names}}|{{.State}}'
     if ($LASTEXITCODE) { throw "docker ps failed: $LASTEXITCODE" }
     $runners = @(foreach ($line in $lines) {
             $proj, $service, $name, $state = $line -split '\|', 4
-            if ($service -match '^runner(\d+)$') {
+            if ($service -match '^runner(\d+)$' -and $proj.StartsWith($config.Prefix)) {
                 [pscustomobject]@{ Project = $proj; Number = [int]$Matches[1]; Container = $name; State = $state }
             }
         })
     # Not ForEach-Object Project: under -WhatIf it asks ShouldProcess for the property, and returns nothing.
     if (-not $Project) { $Project = @($runners | Select-Object -ExpandProperty Project | Sort-Object -Unique) }
-    if (-not $Project) { throw 'no compose runner containers on this host: start them with Start-RunnerFleet' }
+    if (-not $Project) { throw "no compose runner containers with the prefix $($config.Prefix) on this host: start them with Start-RunnerFleet" }
 
     $toStop = [Collections.Generic.List[string]]::new()
     $toStart = [Collections.Generic.List[string]]::new()
@@ -567,13 +1052,13 @@ function Set-RunnerCount {
         }
         $missing = 1..$Count | Where-Object { $mine.Number -notcontains $_ }
         if ($Count -and $missing) {
-            $start = if ($proj -eq 'windows-nano-ci') { 'Start-RunnerFleet -Count' } else { 'Start-RepoRunner -Count' }
+            $start = if ($proj -eq $config.Project) { 'Start-RunnerFleet -Count' } else { 'Start-RepoRunner -Count' }
             Write-Warning "$proj has no runner$($missing -join ', runner'); create them with $start $Count"
         }
     }
 
     if ($toStart.Count) {
-        $null = Assert-FleetDiskSpace -MinFreeGB $MinFreeGB -SkipDiskCheck:$SkipDiskCheck -Action "Starting $($toStart -join ', ')"
+        $null = Assert-FleetDiskSpace -MinFreeGB "$($config.MinFreeGB)" -SkipDiskCheck:$SkipDiskCheck -Action "Starting $($toStart -join ', ')"
         if ($PSCmdlet.ShouldProcess($toStart -join ', ', 'docker start')) {
             docker start @toStart | Out-Host
             if ($LASTEXITCODE) { throw "docker start failed: $LASTEXITCODE" }
@@ -581,7 +1066,7 @@ function Set-RunnerCount {
     }
     if ($toStop.Count) {
         # Stop-ActionRunner does its own -WhatIf and -Confirm for each container.
-        Stop-ActionRunner -Container $toStop -DrainMinutes $DrainMinutes -Force:$Force -WhatIf:$WhatIfPreference
+        Stop-ActionRunner -ConfigPath $config.ConfigPath -Container $toStop -DrainMinutes $DrainMinutes -Force:$Force -WhatIf:$WhatIfPreference
     }
     if (-not ($toStart.Count -or $toStop.Count)) { "Already $Count runner(s) running in: $($Project -join ', ')" | Out-Host }
 }
@@ -622,11 +1107,12 @@ function Remove-StaleFleetTestProject {
 function Test-FleetCompose {
     <#
     .SYNOPSIS
-    Tests the runner fleet's Compose files end to end, without registering any runner.
+    Tests the fleet's Compose files end to end, without registering any runner.
     .DESCRIPTION
-    Validates compose.yaml alone and with compose.ci.yaml, and compose.runners.yaml. Then, under a throwaway project
-    on its own subnet:
-    - builds the artifact cache image (unless -CacheImage is given) and starts it with throwaway volumes;
+    Validates compose.yaml alone, with compose.ci.yaml and with compose.nocache.yaml, and compose.runners.yaml. Then,
+    under a throwaway project on its own subnet, which must not overlap the fleet's:
+    - builds the artifact cache image from Cache.BuildContext (unless -CacheImage is given) and starts it with
+      throwaway volumes;
     - downloads an artifact through it twice from a nanoserver client, by its fixed address (MISS, then HIT);
     - restarts it, and checks that the address is unchanged and the artifact is still a HIT;
     - runs runner1 with compose.ci.yaml's connectivity check: docker pipe, cache, GitHub and the disk probe.
@@ -635,12 +1121,14 @@ function Test-FleetCompose {
     ci-compose-*) whose network still holds the subnet. It never prunes, and never touches another name.
     .PARAMETER ComposeExe
     The docker compose binary.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
     .PARAMETER Project
     The throwaway compose project, which is also the network and the name prefix. It must start with ci-compose-.
     .PARAMETER CacheImage
     Use this cache image instead of building one.
     .PARAMETER RunnerImage
-    The runner image for the connectivity check.
+    The runner image for the connectivity check. Defaults to Runner.Image.
     .PARAMETER ClientImage
     The image the download client runs in.
     .PARAMETER Subnet
@@ -653,9 +1141,9 @@ function Test-FleetCompose {
     Only remove -Project and any stale test project on the subnet, then return. Run it from a CI step that runs even
     when the job is cancelled (if: always()).
     .EXAMPLE
-    Test-FleetCompose -ComposeExe (Install-Compose)
+    Test-FleetCompose -ConfigPath ./fleet.psd1 -ComposeExe (Install-Compose)
     .EXAMPLE
-    Test-FleetCompose -ComposeExe $compose -Project ci-compose-123-1 -CleanupOnly
+    Test-FleetCompose -ConfigPath ./fleet.psd1 -ComposeExe $compose -Project ci-compose-123-1 -CleanupOnly
     #>
     [CmdletBinding()]
     param(
@@ -663,28 +1151,35 @@ function Test-FleetCompose {
         [ValidatePattern('^ci-compose-')]
         [string]$Project = 'ci-compose-' + [guid]::NewGuid().ToString('n').Substring(0, 8),
         [string]$CacheImage,
-        [string]$RunnerImage = 'windows-nano-gh-runner:2022',
+        [string]$RunnerImage,
         [string]$ClientImage = 'mcr.microsoft.com/windows/nanoserver:ltsc2025-amd64',
         [string]$Subnet = '172.31.251.0/24',
         [string]$Gateway = '172.31.251.1',
         [string]$CacheIp = '172.31.251.10',
-        [switch]$CleanupOnly
+        [switch]$CleanupOnly,
+        [string]$ConfigPath
     )
-    $composeFile = Get-FleetFile 'compose.yaml'
-    $ciFile = Get-FleetFile 'compose.ci.yaml'
+    $config = Get-FleetConfig -Path $ConfigPath -Override @{ 'Runner.Image' = $RunnerImage ? $RunnerImage : $null }
+    if ((Test-InSubnet ($Subnet -split '/')[0] $config.Subnet) -or (Test-InSubnet ($config.Subnet -split '/')[0] $Subnet)) {
+        throw "the test subnet $Subnet overlaps the fleet's $($config.Subnet): a test must never collide with the running fleet"
+    }
+    $composeFile = Join-Path $script:ComposeDir 'compose.yaml'
+    $ciFile = Join-Path $script:ComposeDir 'compose.ci.yaml'
     $builtImage = $null
     if (-not $CacheImage) {
-        $CacheImage = "windows-nano-artifact-cache:$Project"
+        if (-not ($config.CacheBuildContext -or $CleanupOnly)) { throw 'no -CacheImage, and no Cache.BuildContext to build one from' }
+        $CacheImage = "$($config.Prefix)artifact-cache:$Project"
         $builtImage = $CacheImage
     }
-    $env:FLEET_PROJECT = $Project
-    $env:FLEET_NETWORK = $Project
-    $env:FLEET_SUBNET = $Subnet
-    $env:FLEET_GATEWAY = $Gateway
-    $env:CACHE_IP = $CacheIp
-    $env:CACHE_IMAGE = $CacheImage
-    $env:RUNNER_IMAGE = $RunnerImage
-    $env:RUNNER_NAME_PREFIX = $Project
+    $environment = Get-FleetComposeEnvironment $config
+    $environment.FLEET_PROJECT = $Project
+    $environment.FLEET_NETWORK = $Project
+    $environment.FLEET_SUBNET = $Subnet
+    $environment.FLEET_GATEWAY = $Gateway
+    $environment.CACHE_IP = $CacheIp
+    $environment.CACHE_IMAGE = $CacheImage
+    $environment.RUNNER_TOKEN = $null
+    for ($n = 1; $n -le $script:MaxRunners; $n++) { $environment["RUNNER_NAME_$n"] = "$Project-$n" }
     $artifact = 'https://www.7-zip.org/a/7zr.exe'
 
     function Invoke-TestCompose([string[]]$Arguments) {
@@ -708,31 +1203,40 @@ function Test-FleetCompose {
         "$What -> $Actual" | Out-Host
     }
 
+    $saved = Push-FleetEnvironment -Environment $environment
     if ($CleanupOnly) {
-        & $ComposeExe -f $composeFile -f $ciFile down -v --remove-orphans 2>&1 | Out-Host
-        Remove-FleetTestProject $Project -Confirm:$false
-        if ($builtImage) { docker image remove $builtImage 2>$null | Out-Null }
-        Remove-StaleFleetTestProject -Subnet $Subnet -Confirm:$false
+        try {
+            & $ComposeExe -f $composeFile -f $ciFile down -v --remove-orphans 2>&1 | Out-Host
+            Remove-FleetTestProject $Project -Confirm:$false
+            if ($builtImage) { docker image remove $builtImage 2>$null | Out-Null }
+            Remove-StaleFleetTestProject -Subnet $Subnet -Confirm:$false
+        }
+        finally {
+            Pop-FleetEnvironment -Saved $saved
+        }
         return
     }
 
     Remove-StaleFleetTestProject -Subnet $Subnet -Keep $Project -Confirm:$false
-
     try {
-        # The fleet file must also validate on its own, as Start-RunnerFleet uses it.
+        # Each file the module uses must validate: compose.yaml alone and without the cache, and the repo runners.
         & $ComposeExe -f $composeFile config --quiet
         if ($LASTEXITCODE) { throw "compose.yaml is not valid: $LASTEXITCODE" }
+        & $ComposeExe -f $composeFile -f (Join-Path $script:ComposeDir 'compose.nocache.yaml') config --quiet
+        if ($LASTEXITCODE) { throw "compose.yaml with compose.nocache.yaml is not valid: $LASTEXITCODE" }
         Invoke-TestCompose config, --quiet
-        # Start-RepoRunner's file only needs to validate: its runners would register with another repository.
-        $env:RUNNER_REPO = 'zippy1981/windows-nano-baseimages'
-        & $ComposeExe -f (Get-FleetFile 'compose.runners.yaml') config --quiet
-        if ($LASTEXITCODE) { throw "compose.runners.yaml is not valid: $LASTEXITCODE" }
-        Remove-Item Env:RUNNER_REPO
-        'compose.yaml, compose.yaml + compose.ci.yaml and compose.runners.yaml are valid' | Out-Host
+        $repoSaved = Push-FleetEnvironment -Environment @{ RUNNER_NAME_PREFIX = "$Project-repo"; RUNNER_REPO = 'octo-org/octo-repo' }
+        try {
+            & $ComposeExe -f (Join-Path $script:ComposeDir 'compose.runners.yaml') config --quiet
+            if ($LASTEXITCODE) { throw "compose.runners.yaml is not valid: $LASTEXITCODE" }
+        }
+        finally {
+            Pop-FleetEnvironment -Saved $repoSaved
+        }
+        'compose.yaml (alone, with compose.nocache.yaml and with compose.ci.yaml) and compose.runners.yaml are valid' | Out-Host
 
         if ($builtImage) {
-            $context = Join-Path $script:FleetRoot '..\..\nano-server\nano-server-artifact-cache'
-            docker build --memory 4g -t $builtImage $context | Out-Host
+            docker build --memory 4g -t $builtImage $config.CacheBuildContext | Out-Host
             if ($LASTEXITCODE) { throw "building $builtImage failed: $LASTEXITCODE" }
         }
 
@@ -760,8 +1264,9 @@ function Test-FleetCompose {
     finally {
         & $ComposeExe -f $composeFile -f $ciFile down -v --remove-orphans 2>&1 | Out-Host
         if ($builtImage) { docker rmi $builtImage 2>$null | Out-Null }
+        Pop-FleetEnvironment -Saved $saved
     }
 }
 
-Export-ModuleMember -Function Install-Compose, Test-FleetDiskSpace, Start-RunnerFleet, Start-RepoRunner, Stop-ActionRunner,
-    Set-RunnerCount, Test-FleetCompose -Alias Start-RepoRunners, Stop-ActionRunners
+Export-ModuleMember -Function Get-FleetConfig, Test-FleetConfig, Install-Compose, Test-FleetDiskSpace, Start-RunnerFleet,
+    Start-RepoRunner, Stop-ActionRunner, Set-RunnerCount, Test-FleetCompose -Alias Start-RepoRunners, Stop-ActionRunners

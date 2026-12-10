@@ -1,8 +1,8 @@
-# Module manifest for RunnerFleet: the self-hosted GitHub Actions runner fleet under docker compose (ADR 0015),
-# with its disk-space guard (ADR 0021). The scripts in ci/runner-fleet/ are thin wrappers around these functions.
+# Module manifest for RunnerFleet: self-hosted GitHub Actions runners in Windows containers under docker compose,
+# configured per owner (fleet.psd1), with a free disk space guard. ci/runner-fleet/'s scripts wrap these functions.
 @{
     RootModule           = 'RunnerFleet.psm1'
-    ModuleVersion        = '0.1.0'
+    ModuleVersion        = '0.2.0'
     GUID                 = '6a0c7a52-58e4-4d0b-9d2f-3c1d3b1f7e21'
     Author               = 'Justin Dearing'
     CompanyName          = 'zippy1981'
@@ -11,12 +11,14 @@
     PowerShellVersion    = '7.4'
     CompatiblePSEditions = @('Core')
     FunctionsToExport    = @(
+        'Get-FleetConfig'
         'Install-Compose'
         'Set-RunnerCount'
         'Start-RepoRunner'
         'Start-RunnerFleet'
         'Stop-ActionRunner'
         'Test-FleetCompose'
+        'Test-FleetConfig'
         'Test-FleetDiskSpace'
     )
     CmdletsToExport      = @()
