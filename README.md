@@ -113,6 +113,7 @@ Set `RUNNER_FLEET_CONFIG` to the file's path to leave out `-ConfigPath`.
 | `Set-RunnerCount` | Keeps `runner1` to `runner<Count>` running in each of the fleet's projects; stops the rest after their jobs |
 | `Stop-ActionRunner` | Waits until GitHub reports each selected runner idle, then stops its container |
 | `Test-FleetDiskSpace` | Free space on Docker's data-root drive against the minimum |
+| `Invoke-FleetMaintenance` | When no runner is busy, removes dangling images (and optionally stale CI images) one by one with `docker rmi`, and reports free space, what was kept and why; `-WhatIf` shows the plan |
 | `Install-Compose` | Downloads the pinned `docker-compose.exe` and checks its SHA-256 |
 | `Test-FleetCompose` | Tests the compose files end to end under a throwaway project, without registering runners |
 
@@ -179,11 +180,47 @@ When Docker's data-root drive fills up, builds and runners fail with "not enough
 - `Start-RunnerFleet`, `Start-RepoRunner` and `Set-RunnerCount` (when it starts runners) refuse below `Disk.MinFreeGB`. `-SkipDiskCheck` overrides it.
 - The runner image's job-started hook fails each job before its first step when the host is below the minimum. A container's own `C:` is a 127 GB sandbox that says nothing about the host, so the compose files mount an empty named volume, `disk-probe`, at `C:\fleet-disk-probe`: named volumes live under Docker's data root, so its free space is the host drive's.
 
+## Host maintenance
+
+Dangling images and stale CI images pile up on a shared host until its disk fills. `Invoke-FleetMaintenance` is the supported way to clear them ([OP-0004](docs/adr/operational/OP-0004-host-maintenance-removes-images-only-when-the-fleet-is-idle.md)). Run it on the host. See the plan first:
+
+```pwsh
+Invoke-FleetMaintenance -ConfigPath C:\fleet\fleet.psd1 -WhatIf
+```
+
+What it does, in order:
+
+1. Reports free space on Docker's data-root drive.
+2. Checks that no runner is busy: every runner container with the prefix (or matching `HandStarted`), asked of GitHub. If one is busy it names it and stops with `Status = Busy`, unless `-Wait 02:00:00` polls (every `-PollSeconds`, 15 by default) until the host is idle or the time runs out. It checks again just before the first removal. It never stops or recreates runners or the artifact cache, and if GitHub can't be asked it fails rather than assume idle.
+3. Removes each dangling image with `docker rmi <id>`, never `docker image prune`. An image `docker rmi` refuses (in use) is kept and counted. Nothing is forced.
+4. With `-StaleCiOlderThan 7.00:00:00`, also removes tagged images that match `-StaleCiPattern` (default `*:ci-*`) and are strictly older than that. Images a container was created from, the runner and cache images (and other tags of their IDs), anything matching `HandStarted.ImagePattern`, and images whose creation time can't be read are kept.
+5. Reports free space before and after, the images removed, the images kept with the reason for each, and `docker system df`. Windows frees layers a little late, so "after" can undercount.
+6. With `-IncludeOrphanReport`, lists layer folders under `<data-root>\windowsfilter` that no image (`image\windowsfilter\layerdb\sha256\*\cache-id`) or container (`layerdb\mounts\*\mount-id`, `init-id`) references, marking folders written in the last 3 hours as `Recent`. It needs an elevated session; without one it says so and skips the report. **It only reports and never deletes.** It gives folder counts and no sizes: Windows layers share files through hard links, so summed folder sizes over-count what removing the folders would free, and a sum would be a misleading "reclaimable" figure.
+
+It returns one object: `Status` (`Completed` or `Busy`), `FreeGBBefore`, `FreeGBAfter`, `Removed`, `WouldRemove`, `Kept` (each with a `Category` and `Reason`), the counts, `SystemDf`, `BusyRunners` and `OrphanReport`. A busy host is a status, not an error, so a script decides what to do.
+
+To run it every week between jobs, use a scheduled task on the host that waits up to two hours for the runners to go idle, and sets the exit code from the result. Create the task yourself: the module never installs one.
+
+```pwsh
+# C:\fleet\Invoke-Weekly.ps1: run elevated as an administrator who is logged in to gh
+Import-Module C:\fleet\modules\RunnerFleet
+$result = Invoke-FleetMaintenance -ConfigPath C:\fleet\fleet.psd1 -Wait 02:00:00 -StaleCiOlderThan 7.00:00:00 -IncludeOrphanReport
+if ($result.Status -ne 'Completed') { exit 1 }   # still busy: try again next week, or run it by hand
+```
+
+```pwsh
+$action  = New-ScheduledTaskAction -Execute pwsh.exe -Argument '-NoProfile -File C:\fleet\Invoke-Weekly.ps1'
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 03:00
+Register-ScheduledTask -TaskName 'RunnerFleet maintenance' -Action $action -Trigger $trigger -RunLevel Highest
+```
+
+A job could still start between the check and a removal. Pick a quiet time, and remember that `docker rmi` refuses an image a container uses.
+
 ## Safety rules
 
 Whatever the configuration says, the module:
 
-- never runs `docker ... prune`;
+- never runs `docker ... prune`, and deletes only the images `Invoke-FleetMaintenance` removes, one at a time with `docker rmi`, when no runner is busy;
 - never starts, scales or stops a compose project or container whose name doesn't start with `Prefix`, or a hand-started container that doesn't match `HandStarted`;
 - stops runners only after GitHub reports them idle, unless `-Force`;
 - refuses to start runners on a low disk, unless `-SkipDiskCheck`;
