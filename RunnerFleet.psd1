@@ -13,6 +13,7 @@
     FunctionsToExport    = @(
         'Get-FleetConfig'
         'Install-Compose'
+        'Invoke-FleetMaintenance'
         'Set-RunnerCount'
         'Start-RepoRunner'
         'Start-RunnerFleet'

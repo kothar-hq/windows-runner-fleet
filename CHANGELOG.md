@@ -4,6 +4,7 @@ All notable changes to RunnerFleet. Versions follow [Semantic Versioning](https:
 
 ## Unreleased
 
+- `Invoke-FleetMaintenance` removes dangling images (and, with `-StaleCiOlderThan`, stale CI images) one by one with `docker rmi` when no runner is busy, with `-Wait`, `-WhatIf`, a report of free space, kept images and `docker system df`, and an elevated, report-only `-IncludeOrphanReport` for unreferenced layer folders ([OP-0004](docs/adr/operational/OP-0004-host-maintenance-removes-images-only-when-the-fleet-is-idle.md)).
 - The module moved here from [zippy1981/windows-nano-demos](https://github.com/zippy1981/windows-nano-demos) with its history (`ci/runner-fleet/RunnerFleet/` and the compose files' earlier paths).
 - `Test-FleetCompose` keeps the download client's CA under `%TEMP%`, which current Nano Server images' `ContainerUser` can write.
 - `Test-FleetCompose` removes stale `ci-compose-*` test projects that still hold its subnet before it starts, and has `-CleanupOnly` for a CI step that runs even when the job is cancelled. `-Project` must start with `ci-compose-`.

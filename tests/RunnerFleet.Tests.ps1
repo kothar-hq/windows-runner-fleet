@@ -80,8 +80,8 @@ Describe 'RunnerFleet' {
 
     Describe 'the module' {
         BeforeAll {
-            $script:exported = @('Get-FleetConfig', 'Install-Compose', 'Set-RunnerCount', 'Start-RepoRunner', 'Start-RunnerFleet',
-                'Stop-ActionRunner', 'Test-FleetCompose', 'Test-FleetConfig', 'Test-FleetDiskSpace')
+            $script:exported = @('Get-FleetConfig', 'Install-Compose', 'Invoke-FleetMaintenance', 'Set-RunnerCount', 'Start-RepoRunner',
+                'Start-RunnerFleet', 'Stop-ActionRunner', 'Test-FleetCompose', 'Test-FleetConfig', 'Test-FleetDiskSpace')
         }
 
         It 'exports exactly the fleet functions' {
@@ -99,8 +99,8 @@ Describe 'RunnerFleet' {
         }
 
         It '<_> has help with a synopsis, an example and every parameter' -ForEach @(
-            'Get-FleetConfig', 'Install-Compose', 'Set-RunnerCount', 'Start-RepoRunner', 'Start-RunnerFleet', 'Stop-ActionRunner',
-            'Test-FleetCompose', 'Test-FleetConfig', 'Test-FleetDiskSpace'
+            'Get-FleetConfig', 'Install-Compose', 'Invoke-FleetMaintenance', 'Set-RunnerCount', 'Start-RepoRunner', 'Start-RunnerFleet',
+            'Stop-ActionRunner', 'Test-FleetCompose', 'Test-FleetConfig', 'Test-FleetDiskSpace'
         ) {
             $help = Get-Help $_ -Full
             $help.Synopsis | Should -Not -BeNullOrEmpty
@@ -601,6 +601,389 @@ Describe 'RunnerFleet' {
 
         It 'throws when there are no runner containers with the prefix' {
             { Set-RunnerCount -ConfigPath $script:orgConfig -Count 1 } | Should -Throw '*no compose runner containers with the prefix acme-*'
+        }
+    }
+
+    Describe 'Invoke-FleetMaintenance' {
+        BeforeAll {
+            $script:t0 = [DateTimeOffset]::new(2026, 12, 11, 12, 0, 0, [timespan]::Zero)
+            function script:New-ImageLine([string]$Id, [string]$Repository, [string]$Tag, [DateTimeOffset]$Created) {
+                "sha256:$Id|$Repository|$Tag|$($Created.ToString('yyyy-MM-dd HH:mm:ss')) +0000 UTC"
+            }
+            $script:week = [timespan]::FromDays(7)
+        }
+
+        BeforeEach {
+            $t0 = $script:t0
+            $global:Now = $t0
+            $global:Fake = @{
+                Images          = @(
+                    (New-ImageLine 'aaa' '<none>' '<none>' $t0.AddDays(-30))
+                    (New-ImageLine 'bbb' '<none>' '<none>' $t0.AddDays(-30))
+                    (New-ImageLine 'ccc' '<none>' '<none>' $t0.AddDays(-30))
+                    (New-ImageLine 'old' 'acme/app' 'ci-old' $t0.AddDays(-10))
+                    (New-ImageLine 'edge' 'acme/app' 'ci-exactly' $t0.AddDays(-7))
+                    (New-ImageLine 'over' 'acme/app' 'ci-over' $t0.AddDays(-7).AddSeconds(-1))
+                    (New-ImageLine 'under' 'acme/app' 'ci-under' $t0.AddDays(-7).AddSeconds(1))
+                    (New-ImageLine 'used' 'acme/app' 'ci-used' $t0.AddDays(-20))
+                    (New-ImageLine 'runner' 'windows-nano-gh-runner' '2022' $t0.AddDays(-40))
+                    (New-ImageLine 'cache' 'windows-nano-artifact-cache' '2025' $t0.AddDays(-40))
+                    (New-ImageLine 'web' 'nginx' 'latest' $t0.AddDays(-40))
+                    'sha256:nodate|acme/app|ci-nodate|not a date'
+                )
+                Ids             = @{ 'windows-nano-gh-runner:2022' = 'sha256:runner'; 'windows-nano-artifact-cache:2025' = 'sha256:cache' }
+                ContainerIds    = @('c1')
+                ContainerImages = @('sha256:ccc', 'sha256:used', 'sha256:runner')
+                Runners         = @('windows-nano-ci-runner1-1|windows-nano-gh-runner:2022|windows-nano-ci', 'web|nginx|', 'someone-else-runner1-1|windows-nano-gh-runner:2022|someone-else')
+                Refuse          = @('sha256:bbb')
+                Rmi             = [Collections.Generic.List[string]]::new()
+                Calls           = [Collections.Generic.List[string]]::new()
+                GhCalls         = 0
+                BusyFromCall    = 0
+                BusyUntil       = [DateTimeOffset]::MinValue
+                Free            = @(5.5, 9.25)
+                DiskCalls       = 0
+            }
+            Mock Get-Date { $global:Now.UtcDateTime } -ModuleName RunnerFleet
+            Mock Start-Sleep { $global:Now = $global:Now.AddSeconds($Seconds); $global:Fake.Calls.Add('sleep') } -ModuleName RunnerFleet
+            Mock Test-FleetElevated { $true } -ModuleName RunnerFleet
+            Mock Test-FleetDiskSpace {
+                $free = $global:Fake.Free[[math]::Min($global:Fake.DiskCalls, $global:Fake.Free.Count - 1)]
+                $global:Fake.DiskCalls++
+                [pscustomobject]@{ DockerRootDir = 'D:\docker'; Drive = 'D'; FreeGB = $free; Enough = $true }
+            } -ModuleName RunnerFleet
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                $global:Fake.GhCalls++
+                $busy = ($global:Fake.BusyFromCall -and $global:Fake.GhCalls -ge $global:Fake.BusyFromCall) -or $global:Now -lt $global:Fake.BusyUntil
+                '{"name":"windows-nano-ci-runner1-1","busy":' + ($busy ? 'true' : 'false') + '}'
+            } -ModuleName RunnerFleet
+            Mock docker {
+                $global:LASTEXITCODE = 0
+                $global:Fake.Calls.Add(($args -join ' '))
+                switch ($args[0]) {
+                    'image' {
+                        if ($args[1] -eq 'ls') { $global:Fake.Images }
+                        elseif ($global:Fake.Ids.ContainsKey($args[-1])) { $global:Fake.Ids[$args[-1]] }
+                        else { $global:LASTEXITCODE = 1 }
+                    }
+                    'ps' { if ($args -contains '-a') { $global:Fake.ContainerIds } else { $global:Fake.Runners } }
+                    'inspect' {
+                        if ($args -contains '-f') { "RUNNER_NAME=$($args[-1])", 'RUNNER_URL=https://github.com/zippy1981/windows-nano-demos' }
+                        else { $global:Fake.ContainerImages }
+                    }
+                    'rmi' {
+                        $global:Fake.Rmi.Add($args[1])
+                        if ($global:Fake.Refuse -contains $args[1]) { 'Error response from daemon: conflict: unable to delete (cannot be forced)'; $global:LASTEXITCODE = 1 }
+                        else { "Deleted: $($args[1])" }
+                    }
+                    'system' { 'TYPE   TOTAL', 'Images 12' }
+                }
+            } -ModuleName RunnerFleet
+        }
+
+        AfterAll {
+            $global:Fake = $null
+            $global:Now = $null
+        }
+
+        Context 'a busy runner' {
+            BeforeEach { $global:Fake.BusyFromCall = 1 }
+
+            It 'does nothing, and names the busy runner' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -WarningVariable warned -WarningAction SilentlyContinue
+                $result.Status | Should -Be 'Busy'
+                $result.BusyRunners.RunnerName | Should -Be 'windows-nano-ci-runner1-1'
+                $global:Fake.Rmi | Should -BeNullOrEmpty
+                Should -Invoke docker -ModuleName RunnerFleet -Times 0 -ParameterFilter { $args[0] -eq 'image' -and $args[1] -eq 'ls' }
+                "$warned" | Should -Match 'windows-nano-ci-runner1-1'
+            }
+
+            It 'still reports free space first' {
+                (Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null).FreeGBBefore | Should -Be 5.5
+            }
+
+            It 'never stops, removes or recreates containers' {
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null | Out-Null
+                $global:Fake.Calls | Where-Object { $_ -match '^(stop|kill|rm|start|restart|compose|container)\b' } | Should -BeNullOrEmpty
+            }
+
+            It 'does not wait without -Wait' {
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null | Out-Null
+                Should -Invoke Start-Sleep -ModuleName RunnerFleet -Times 0
+            }
+
+            It 'gives up when -Wait runs out, polling at -PollSeconds' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -Wait 00:01:00 -PollSeconds 20 3>$null
+                $result.Status | Should -Be 'Busy'
+                Should -Invoke Start-Sleep -ModuleName RunnerFleet -Times 3 -Exactly -ParameterFilter { $Seconds -eq 20 }
+                $global:Fake.Rmi | Should -BeNullOrEmpty
+            }
+
+            It 'carries on once the runner goes idle within -Wait' {
+                $global:Fake.BusyFromCall = 0
+                $global:Fake.BusyUntil = $script:t0.AddSeconds(30)
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -Wait 00:05:00 -PollSeconds 20
+                $result.Status | Should -Be 'Completed'
+                Should -Invoke Start-Sleep -ModuleName RunnerFleet -Times 2 -Exactly
+                $global:Fake.Rmi.Count | Should -BeGreaterThan 0
+            }
+
+            It 'fails closed when GitHub can''t be asked' {
+                Mock gh { $global:LASTEXITCODE = 1 } -ModuleName RunnerFleet
+                { Invoke-FleetMaintenance -ConfigPath $script:repoConfig } | Should -Throw '*listing the runners*'
+                $global:Fake.Rmi | Should -BeNullOrEmpty
+            }
+        }
+
+        It 'checks again before the first removal, and removes nothing if a runner became busy' {
+            $global:Fake.BusyFromCall = 2
+            $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null
+            $result.Status | Should -Be 'Busy'
+            $global:Fake.Rmi | Should -BeNullOrEmpty
+        }
+
+        Context 'dangling images' {
+            It 'removes each by id with docker rmi, skips one docker refuses, and counts it' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig
+                $result.Status | Should -Be 'Completed'
+                $global:Fake.Rmi | Should -Be @('sha256:aaa', 'sha256:bbb')
+                $result.Removed.Id | Should -Be @('sha256:aaa')
+                $result.RemovedCount | Should -Be 1
+                $result.RefusedCount | Should -Be 1
+                ($result.Kept | Where-Object Id -EQ 'sha256:bbb').Reason | Should -Match 'docker rmi refused: Error response.*conflict'
+            }
+
+            It 'keeps a dangling image a container was created from, without asking docker' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig
+                ($result.Kept | Where-Object Id -EQ 'sha256:ccc').Category | Should -Be 'InUse'
+                $global:Fake.Rmi | Should -Not -Contain 'sha256:ccc'
+            }
+
+            It 'leaves tagged images alone without -StaleCiOlderThan' {
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig | Out-Null
+                $global:Fake.Rmi | Where-Object { $_ -notmatch '^sha256:' } | Should -BeNullOrEmpty
+            }
+
+            It 'never prunes or forces, and touches nothing but images' {
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week | Out-Null
+                $global:Fake.Calls | Where-Object { $_ -match 'prune|--force|\s-f\s' -and $_ -notmatch '^inspect -f' } | Should -BeNullOrEmpty
+                $global:Fake.Calls | Where-Object { $_ -match '^(stop|kill|rm|start|restart|compose|container|network|volume)\b' } | Should -BeNullOrEmpty
+            }
+
+            It 'reports free space before and after, and docker system df' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig
+                $result.FreeGBBefore | Should -Be 5.5
+                $result.FreeGBAfter | Should -Be 9.25
+                $result.DockerRootDir | Should -Be 'D:\docker'
+                $result.SystemDf | Should -Contain 'Images 12'
+            }
+
+            It 'carries on when docker system df fails' {
+                Mock docker {
+                    $global:LASTEXITCODE = 0
+                    switch ($args[0]) {
+                        'image' { if ($args[1] -eq 'ls') { $global:Fake.Images } else { $global:LASTEXITCODE = 1 } }
+                        'rmi' { "Deleted: $($args[1])" }
+                        'system' { $global:LASTEXITCODE = 1 }
+                    }
+                } -ModuleName RunnerFleet
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null
+                $result.SystemDf | Should -BeNullOrEmpty
+                $result.Status | Should -Be 'Completed'
+            }
+        }
+
+        Context '-WhatIf' {
+            It 'plans the removals and changes nothing' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week -WhatIf
+                $global:Fake.Rmi | Should -BeNullOrEmpty
+                $result.RemovedCount | Should -Be 0
+                $result.WouldRemove.Id | Should -Be @('sha256:aaa', 'sha256:bbb', 'sha256:old', 'sha256:over')
+                $result.WouldRemoveCount | Should -Be 4
+            }
+
+            It 'still reads: docker system df and the busy check' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -WhatIf
+                $result.SystemDf | Should -Not -BeNullOrEmpty
+                $global:Fake.GhCalls | Should -BeGreaterThan 0
+            }
+        }
+
+        Context 'stale CI images' {
+            It 'removes matching images older than the threshold, by tag and not id' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week
+                $global:Fake.Rmi | Should -Contain 'acme/app:ci-old'
+                $global:Fake.Rmi | Should -Contain 'acme/app:ci-over'
+                $result.Removed.Kind | Should -Contain 'StaleCi'
+            }
+
+            It 'keeps an image exactly at the threshold, and one a second younger' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-exactly'
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-under'
+                ($result.Kept | Where-Object Image -Like 'acme/app:ci-exactly*').Category | Should -Be 'TooNew'
+                ($result.Kept | Where-Object Image -Like 'acme/app:ci-under*').Category | Should -Be 'TooNew'
+            }
+
+            It 'removes the exact-age image once the threshold is a second shorter' {
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan ($script:week - [timespan]::FromSeconds(1)) | Out-Null
+                $global:Fake.Rmi | Should -Contain 'acme/app:ci-exactly'
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-under'
+            }
+
+            It 'keeps an image a container was created from' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-used'
+                ($result.Kept | Where-Object Image -Like 'acme/app:ci-used*').Category | Should -Be 'InUse'
+            }
+
+            It 'keeps an image whose age it can''t read' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-nodate'
+                ($result.Kept | Where-Object Image -Like 'acme/app:ci-nodate*').Category | Should -Be 'AgeUnknown'
+            }
+
+            It 'never removes the fleet''s runner or cache image, even if a pattern matches them' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan 1.00:00:00 -StaleCiPattern '*windows-nano*', '*:2022'
+                $global:Fake.Rmi | Should -Not -Contain 'windows-nano-gh-runner:2022'
+                $global:Fake.Rmi | Should -Not -Contain 'windows-nano-artifact-cache:2025'
+                @($result.Kept | Where-Object Category -EQ 'Protected').Count | Should -Be 2
+            }
+
+            It 'protects an image sharing the runner image''s id under another tag' {
+                $global:Fake.Images += New-ImageLine 'runner' 'acme/app' 'ci-runner-copy' $script:t0.AddDays(-90)
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week | Out-Null
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-runner-copy'
+            }
+
+            It 'protects images matching HandStarted.ImagePattern' {
+                $global:Fake.Images += New-ImageLine 'hand' 'x/windows-nano-gh-runner' 'ci-1' $script:t0.AddDays(-90)
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week | Out-Null
+                $global:Fake.Rmi | Should -Not -Contain 'x/windows-nano-gh-runner:ci-1'
+            }
+
+            It 'honours a custom pattern instead of *:ci-*' {
+                $global:Fake.Images += New-ImageLine 'exp' 'lab/exp' 'try1' $script:t0.AddDays(-90)
+                Invoke-FleetMaintenance -ConfigPath $script:repoConfig -StaleCiOlderThan $script:week -StaleCiPattern 'lab/*' | Out-Null
+                $global:Fake.Rmi | Should -Contain 'lab/exp:try1'
+                $global:Fake.Rmi | Should -Not -Contain 'acme/app:ci-old'
+            }
+
+            It 'refuses <Case>' -ForEach @(
+                @{ Case = 'a pattern that is only wildcards'; Arguments = @{ StaleCiOlderThan = [timespan]::FromDays(1); StaleCiPattern = '*' }; Message = '*only wildcards*' }
+                @{ Case = 'a zero age'; Arguments = @{ StaleCiOlderThan = [timespan]::Zero }; Message = '*longer than zero*' }
+                @{ Case = 'a negative wait'; Arguments = @{ Wait = [timespan]::FromSeconds(-1) }; Message = '*must not be negative*' }
+            ) {
+                { Invoke-FleetMaintenance -ConfigPath $script:repoConfig @Arguments } | Should -Throw $Message
+                $global:Fake.Rmi | Should -BeNullOrEmpty
+            }
+        }
+
+        Context 'the orphan report' {
+            It 'says so and skips it when not elevated' {
+                Mock Test-FleetElevated { $false } -ModuleName RunnerFleet
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -IncludeOrphanReport -WarningVariable warned -WarningAction SilentlyContinue
+                $result.OrphanReport.Status | Should -Be 'SkippedNotElevated'
+                "$warned" | Should -Match 'elevated'
+            }
+
+            It 'is left out unless asked for' {
+                (Invoke-FleetMaintenance -ConfigPath $script:repoConfig).OrphanReport | Should -BeNullOrEmpty
+            }
+
+            It 'reports a failure to read the data root without failing the run' {
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -IncludeOrphanReport 3>$null
+                $result.OrphanReport.Status | Should -Be 'Failed'
+                $result.Status | Should -Be 'Completed'
+            }
+
+            It 'is skipped while a runner is busy' {
+                $global:Fake.BusyFromCall = 1
+                (Invoke-FleetMaintenance -ConfigPath $script:repoConfig -IncludeOrphanReport 3>$null).OrphanReport | Should -BeNullOrEmpty
+            }
+
+            Context 'on a fake data root' {
+                BeforeAll {
+                    $script:root = Join-Path $script:configDir 'docker-root'
+                    $filter = Join-Path $script:root 'windowsfilter'
+                    $layerdb = Join-Path $script:root 'image/windowsfilter/layerdb'
+                    foreach ($folder in 'A', 'B', 'B-init', 'C', 'D', 'E', 'F') { New-Item -ItemType Directory -Path (Join-Path $filter $folder) -Force | Out-Null }
+                    # An image's layer A, whose cache-id has no trailing newline, and a container's layer B with its init layer
+                    New-Item -ItemType Directory -Path (Join-Path $layerdb 'sha256/1111') -Force | Out-Null
+                    [IO.File]::WriteAllText((Join-Path $layerdb 'sha256/1111/cache-id'), 'A')
+                    # A layer with no cache-id
+                    New-Item -ItemType Directory -Path (Join-Path $layerdb 'sha256/2222') -Force | Out-Null
+                    New-Item -ItemType Directory -Path (Join-Path $layerdb 'mounts/container1') -Force | Out-Null
+                    Set-Content -LiteralPath (Join-Path $layerdb 'mounts/container1/mount-id') -Value 'B'
+                    Set-Content -LiteralPath (Join-Path $layerdb 'mounts/container1/init-id') -Value 'B-init'
+                    # C is the orphan, written 5 hours before "now"; D 1 hour; E exactly 3 hours; F 2 hours 59 minutes
+                    $written = @{ A = 100; B = 100; 'B-init' = 100; C = 300; D = 60; E = 180; F = 179 }
+                    foreach ($name in $written.Keys) {
+                        (Get-Item -LiteralPath (Join-Path $filter $name)).LastWriteTimeUtc = $script:t0.UtcDateTime.AddMinutes(-$written[$name])
+                    }
+                }
+
+                It 'finds the folders no image or container references, with counts and no sizes' {
+                    $report = InModuleScope RunnerFleet -Parameters @{ Root = $script:root; Now = $script:t0 } { Get-FleetOrphanLayer -DockerRootDir $Root -Now $Now }
+                    $report.FolderCount | Should -Be 7
+                    $report.ReferencedByImages | Should -Be 1
+                    $report.ReferencedByContainers | Should -Be 2
+                    $report.OrphanCount | Should -Be 4
+                    ($report.Orphans.Name | Sort-Object) | Should -Be @('C', 'D', 'E', 'F')
+                    $report.Orphans.Name | Should -Not -Contain 'A'
+                    $report.Orphans.Name | Should -Not -Contain 'B'
+                    $report.Orphans.Name | Should -Not -Contain 'B-init'
+                    $report.Note | Should -Match 'hard links'
+                    $report.PSObject.Properties.Name | Should -Not -Contain 'SizeGB'
+                    $report.Orphans[0].PSObject.Properties.Name | Should -Not -Contain 'SizeGB'
+                }
+
+                It 'marks folders written in the last 3 hours as Recent, and not one at exactly 3 hours' {
+                    $report = InModuleScope RunnerFleet -Parameters @{ Root = $script:root; Now = $script:t0 } { Get-FleetOrphanLayer -DockerRootDir $Root -Now $Now }
+                    ($report.Orphans | Where-Object Recent).Name | Sort-Object | Should -Be @('D', 'F')
+                    $report.RecentCount | Should -Be 2
+                }
+
+                It 'deletes nothing' {
+                    InModuleScope RunnerFleet -Parameters @{ Root = $script:root; Now = $script:t0 } { Get-FleetOrphanLayer -DockerRootDir $Root -Now $Now } | Out-Null
+                    (Get-ChildItem -LiteralPath (Join-Path $script:root 'windowsfilter') -Directory).Count | Should -Be 7
+                }
+
+                It 'is part of the maintenance result when elevated' {
+                    Mock Test-FleetDiskSpace { [pscustomobject]@{ DockerRootDir = $script:root; Drive = 'D'; FreeGB = 5; Enough = $true } } -ModuleName RunnerFleet
+                    $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig -IncludeOrphanReport
+                    $result.OrphanReport.OrphanCount | Should -Be 4
+                    $result.OrphanReport.Orphans.Name | Should -Contain 'C'
+                }
+
+                It 'refuses to call every folder an orphan when it finds no references' {
+                    $bare = Join-Path $script:configDir 'bare-root'
+                    New-Item -ItemType Directory -Path (Join-Path $bare 'windowsfilter/X'), (Join-Path $bare 'image/windowsfilter/layerdb/sha256'), (Join-Path $bare 'image/windowsfilter/layerdb/mounts') -Force | Out-Null
+                    { InModuleScope RunnerFleet -Parameters @{ Root = $bare; Now = $script:t0 } { Get-FleetOrphanLayer -DockerRootDir $Root -Now $Now } } | Should -Throw '*Not calling every folder an orphan*'
+                }
+
+                It 'throws when it isn''t a Windows Docker data root' {
+                    $empty = Join-Path $script:configDir 'not-a-root'
+                    New-Item -ItemType Directory -Path $empty -Force | Out-Null
+                    { InModuleScope RunnerFleet -Parameters @{ Root = $empty; Now = $script:t0 } { Get-FleetOrphanLayer -DockerRootDir $Root -Now $Now } } | Should -Throw '*not found*'
+                }
+            }
+        }
+
+        Context 'the docker CreatedAt format' {
+            It 'parses <Text>' -ForEach @(
+                @{ Text = '2026-12-01 10:22:33 +0000 UTC'; Expected = '2026-12-01T10:22:33+00:00' }
+                @{ Text = '2026-12-01 10:22:33 -0530 EST'; Expected = '2026-12-01T10:22:33-05:30' }
+                @{ Text = '2026-12-01 10:22:33 +0100 CET'; Expected = '2026-12-01T10:22:33+01:00' }
+            ) {
+                $parsed = InModuleScope RunnerFleet -Parameters @{ Text = $Text } { ConvertFrom-DockerCreatedAt $Text }
+                $parsed.ToString('yyyy-MM-ddTHH:mm:sszzz') | Should -Be $Expected
+            }
+
+            It 'gives $null for text it doesn''t know' {
+                InModuleScope RunnerFleet { ConvertFrom-DockerCreatedAt 'yesterday' } | Should -BeNullOrEmpty
+            }
         }
     }
 

@@ -521,6 +521,193 @@ function Get-RunnerBusyMap {
     $map
 }
 
+function Get-BusyFleetRunner {
+    <#
+    .SYNOPSIS
+    The running runner containers (the fleet's, per-repository ones and hand-started ones) that GitHub reports busy.
+    .DESCRIPTION
+    Runner containers are those with the configured prefix running the configured runner image, plus any that match
+    HandStarted. A runner GitHub doesn't know counts as idle, as in Stop-ActionRunner. If GitHub can't be asked, it
+    throws, so a failed check is never read as "idle".
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][pscustomobject]$Config)
+    $found = [Collections.Generic.Dictionary[string, object]]::new()
+    $imagePatterns = @(@($Config.RunnerImage, $Config.HandStartedImagePattern) | Where-Object { $_ } | Select-Object -Unique)
+    # Get-RunnerContainer takes one image pattern, so ask once for each.
+    $passes = @($imagePatterns.Count ? $imagePatterns : '')
+    foreach ($pass in $passes) {
+        $containers = Get-RunnerContainer -NamePattern $Config.HandStartedNamePattern -ImagePattern $pass -IncludeFleet $true `
+            -DefaultTarget $Config.Target -Prefix $Config.Prefix
+        foreach ($container in $containers) { $found[$container.Container] = $container }
+    }
+    $runners = @($found.Values)
+    if (-not $runners) { return }
+    $busy = Get-RunnerBusyMap -Repo @($runners.Repo | Sort-Object -Unique)
+    $runners | Where-Object { $busy["$($_.Repo)/$($_.RunnerName)"] }
+}
+
+function Test-FleetElevated {
+    <#
+    .SYNOPSIS
+    Whether this process runs as an administrator (Windows only).
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    if (-not $IsWindows) { return $false }
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function ConvertFrom-DockerCreatedAt {
+    <#
+    .SYNOPSIS
+    Parses docker's CreatedAt ("2026-12-01 10:22:33 +0000 UTC"); returns $null when it isn't in that form.
+    #>
+    [CmdletBinding()]
+    [OutputType([DateTimeOffset])]
+    param([string]$Value)
+    if ($Value -notmatch '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ([+-])(\d{2})(\d{2})') { return $null }
+    $local = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $offset = [timespan]::new([int]$Matches[3], [int]$Matches[4], 0)
+    if ($Matches[2] -eq '-') { $offset = $offset.Negate() }
+    [DateTimeOffset]::new($local, $offset)
+}
+
+function Get-FleetImage {
+    <#
+    .SYNOPSIS
+    Every image on the host, one object per tag (or one for an untagged image): Id, Reference, Dangling and Created.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    $lines = docker image ls --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedAt}}'
+    if ($LASTEXITCODE) { throw "docker image ls failed: $LASTEXITCODE" }
+    foreach ($line in $lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $id, $repository, $tag, $created = $line -split '\|', 4
+        $tagged = $repository -ne '<none>' -and $tag -ne '<none>'
+        [pscustomobject]@{
+            Id         = $id
+            Repository = $repository
+            Tag        = $tag
+            Reference  = $tagged ? "${repository}:$tag" : $null
+            Dangling   = $repository -eq '<none>' -and $tag -eq '<none>'
+            Created    = ConvertFrom-DockerCreatedAt $created
+        }
+    }
+}
+
+function Get-ContainerImageId {
+    <#
+    .SYNOPSIS
+    The IDs of the images that any container, running or stopped, was created from.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    $containers = @(docker ps -a -q --no-trunc)
+    if ($LASTEXITCODE) { throw "docker ps failed: $LASTEXITCODE" }
+    if (-not $containers) { return }
+    $ids = @(docker inspect --format '{{.Image}}' @containers)
+    if ($LASTEXITCODE) { throw "docker inspect failed: $LASTEXITCODE" }
+    $ids | Where-Object { $_ } | Select-Object -Unique
+}
+
+function Get-FleetProtectedImageId {
+    <#
+    .SYNOPSIS
+    The IDs of the fleet's own images: the runner image, the cache image and anything matching HandStarted.ImagePattern.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][pscustomobject]$Config, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Image)
+    $ids = [Collections.Generic.HashSet[string]]::new()
+    $references = @(@($Config.RunnerImage, $Config.CacheImage) | Where-Object { $_ })
+    foreach ($reference in $references) {
+        $id = docker image inspect --format '{{.Id}}' $reference 2>$null
+        if (-not $LASTEXITCODE -and $id) { [void]$ids.Add("$id".Trim()) }
+    }
+    if ($Config.HandStartedImagePattern) {
+        $matching = @($Image | Where-Object { $_.Reference -and $_.Reference -like $Config.HandStartedImagePattern })
+        foreach ($one in $matching) { [void]$ids.Add($one.Id) }
+    }
+    $ids
+}
+
+function Get-FleetOrphanLayer {
+    <#
+    .SYNOPSIS
+    Finds layer folders under <data-root>\windowsfilter that no image or container references. Read only.
+    .DESCRIPTION
+    An image layer is referenced by image\windowsfilter\layerdb\sha256\<id>\cache-id. A container's writable layer is
+    referenced by layerdb\mounts\<id>\mount-id, and its init layer by init-id. Every folder not named by one of those
+    is an orphan. Folders written within -RecentHours are marked Recent: a pull or build may be writing them.
+    It reports folder counts, never sizes: Windows layers share files through hard links, so summed folder sizes
+    over-count what removing them would free. It throws when the layout isn't as described or no reference is found,
+    rather than call every folder an orphan.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$DockerRootDir,
+        [Parameter(Mandatory)][DateTimeOffset]$Now,
+        [ValidateRange(0, 168)][int]$RecentHours = 3
+    )
+    $filterDir = [IO.Path]::Combine($DockerRootDir, 'windowsfilter')
+    $layerDb = [IO.Path]::Combine($DockerRootDir, 'image', 'windowsfilter', 'layerdb')
+    $imageDir = Join-Path -Path $layerDb -ChildPath 'sha256'
+    $mountDir = Join-Path -Path $layerDb -ChildPath 'mounts'
+    foreach ($required in $filterDir, $imageDir, $mountDir) {
+        if (-not (Test-Path -LiteralPath $required -PathType Container)) { throw "$required not found: is $DockerRootDir a Windows Docker data root?" }
+    }
+    $readId = {
+        param([string]$Folder, [string]$File)
+        $path = Join-Path -Path $Folder -ChildPath $File
+        if (Test-Path -LiteralPath $path -PathType Leaf) { (Get-Content -LiteralPath $path -Raw).Trim() }
+    }
+    $byImage = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $byContainer = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($layer in Get-ChildItem -LiteralPath $imageDir -Directory) {
+        $id = & $readId $layer.FullName 'cache-id'
+        if ($id) { [void]$byImage.Add($id) }
+    }
+    foreach ($mount in Get-ChildItem -LiteralPath $mountDir -Directory) {
+        foreach ($file in 'mount-id', 'init-id') {
+            $id = & $readId $mount.FullName $file
+            if ($id) { [void]$byContainer.Add($id) }
+        }
+    }
+    $folders = @(Get-ChildItem -LiteralPath $filterDir -Directory -Force)
+    if ($folders.Count -and -not ($byImage.Count + $byContainer.Count)) {
+        throw "found $($folders.Count) folder(s) in $filterDir but no cache-id, mount-id or init-id under $layerDb, so the layout isn't what this report expects. Not calling every folder an orphan."
+    }
+    $recentSince = $Now.AddHours(-$RecentHours)
+    $orphans = @(foreach ($folder in $folders) {
+            if ($byImage.Contains($folder.Name) -or $byContainer.Contains($folder.Name)) { continue }
+            [pscustomobject]@{
+                Name          = $folder.Name
+                Path          = $folder.FullName
+                LastWriteTime = $folder.LastWriteTimeUtc
+                Recent        = [DateTimeOffset]$folder.LastWriteTimeUtc -gt $recentSince
+            }
+        })
+    [pscustomobject]@{
+        Status                 = 'Reported'
+        FolderCount            = $folders.Count
+        ReferencedByImages     = @($folders | Where-Object { $byImage.Contains($_.Name) }).Count
+        ReferencedByContainers = @($folders | Where-Object { $byContainer.Contains($_.Name) }).Count
+        OrphanCount            = $orphans.Count
+        RecentCount            = @($orphans | Where-Object Recent).Count
+        RecentHours            = $RecentHours
+        Orphans                = $orphans
+        Note                   = 'Report only: nothing was deleted. Folder sizes are not summed on purpose, because Windows layers share files through hard links and a sum over-counts what removing them would free. Recent folders may belong to a pull or build in progress.'
+    }
+}
+
 #endregion
 
 function Get-FleetConfig {
@@ -1071,6 +1258,220 @@ function Set-RunnerCount {
     if (-not ($toStart.Count -or $toStop.Count)) { "Already $Count runner(s) running in: $($Project -join ', ')" | Out-Host }
 }
 
+function Invoke-FleetMaintenance {
+    <#
+    .SYNOPSIS
+    Frees disk space on an idle host by removing dangling images, and optionally stale CI images, one at a time.
+    .DESCRIPTION
+    Run it on the host, as an administrator for -IncludeOrphanReport, between jobs. In order, it:
+
+    1. loads the fleet's configuration and reports free space on Docker's data-root drive;
+    2. checks that no runner is busy (every runner container with the configured prefix or matching HandStarted, asked
+       of GitHub as Stop-ActionRunner does). If any is, it reports which and stops with Status Busy, unless -Wait gives
+       a time to poll for them to go idle. It never stops or recreates runners or the artifact cache, and if GitHub
+       can't be asked it throws instead of assuming idle;
+    3. removes each dangling image (<none>:<none>) with docker rmi <id>. It never prunes: the daemon is
+       shared. docker rmi is never forced, so an image it refuses (in use) is kept and counted;
+    4. with -StaleCiOlderThan, also removes tagged images that match -StaleCiPattern and were created longer ago than
+       that, with docker rmi <repository:tag>, which only untags when the image has other tags;
+    5. reports free space before and after, what was removed, what was kept and why, and docker system df;
+    6. with -IncludeOrphanReport, lists layer folders no image or container references (see below).
+
+    Never removed: an image any container, running or stopped, was created from; the fleet's runner image
+    (Runner.Image), cache image (Cache.Image) or anything matching HandStarted.ImagePattern; an image whose creation
+    time can't be read, when selecting by age. Free space can lag after docker rmi, as Windows frees layers
+    asynchronously, so the "after" figure may undercount.
+
+    A job could start between the check and the removals, so the runners are checked again just before the first
+    removal. Run it when you expect the host to be quiet.
+
+    -WhatIf lists what would be removed and changes nothing. The orphan report and docker system df only read, so they
+    run under -WhatIf too.
+
+    -IncludeOrphanReport needs an elevated session to read the Docker data root. Without one, it says so and skips the
+    report. It lists folders under <data-root>\windowsfilter that no image\windowsfilter\layerdb\sha256\*\cache-id
+    and no layerdb\mounts\*\mount-id or init-id names. Folders written in the last 3 hours are marked Recent, as a
+    pull or build may be writing them. It reports folder counts and never deletes anything. It doesn't sum sizes:
+    Windows layers share files through hard links, so a sum of folder sizes over-counts what removing them would free.
+
+    Returns one object: Status (Completed, Busy), DockerRootDir, FreeGBBefore, FreeGBAfter, BusyRunners, Removed,
+    WouldRemove, Kept (each with Category and Reason), RemovedCount, WouldRemoveCount, KeptCount, RefusedCount,
+    SystemDf and OrphanReport. A busy host is a Status, not an error, so a script decides what to do.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
+    .PARAMETER Wait
+    How long to poll for busy runners to go idle before giving up. Defaults to not waiting.
+    .PARAMETER PollSeconds
+    How often to ask GitHub while waiting.
+    .PARAMETER StaleCiOlderThan
+    Also remove images matching -StaleCiPattern that were created more than this long ago. Off by default.
+    .PARAMETER StaleCiPattern
+    -like patterns for repository:tag of CI images. Each needs a character that isn't a wildcard. Defaults to *:ci-*.
+    .PARAMETER IncludeOrphanReport
+    Also list layer folders nothing references. Needs elevation. Report only.
+    .EXAMPLE
+    Invoke-FleetMaintenance -ConfigPath C:\fleet\fleet.psd1 -WhatIf
+    .EXAMPLE
+    Invoke-FleetMaintenance -ConfigPath C:\fleet\fleet.psd1 -Wait 02:00:00 -StaleCiOlderThan 7.00:00:00 -IncludeOrphanReport
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param(
+        [string]$ConfigPath,
+        [ValidateScript({ if ($_ -lt [timespan]::Zero) { throw '-Wait must not be negative' } $true })][timespan]$Wait = [timespan]::Zero,
+        [ValidateRange(1, 300)][int]$PollSeconds = 15,
+        [ValidateScript({ if ($_ -le [timespan]::Zero) { throw '-StaleCiOlderThan must be longer than zero' } $true })][timespan]$StaleCiOlderThan,
+        [ValidateNotNullOrEmpty()]
+        [ValidateScript({ if ($_ -notmatch '[^*?\[\]\s]') { throw "the pattern '$_' is only wildcards, so it would match every image" } $true })]
+        [string[]]$StaleCiPattern = @('*:ci-*'),
+        [switch]$IncludeOrphanReport
+    )
+    # A caller's $PSNativeCommandUseErrorActionPreference must not turn a refused docker rmi into a terminating error.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $config = Get-FleetConfig -Path $ConfigPath
+    $selectStale = $PSBoundParameters.ContainsKey('StaleCiOlderThan')
+
+    $before = Test-FleetDiskSpace -MinFreeGB '0'
+    "Free disk before: $($before.FreeGB) GB on $($before.Drive): (Docker data root $($before.DockerRootDir))" | Out-Host
+
+    $result = [ordered]@{
+        Status           = 'Completed'
+        DockerRootDir    = $before.DockerRootDir
+        FreeGBBefore     = $before.FreeGB
+        FreeGBAfter      = $before.FreeGB
+        BusyRunners      = @()
+        Removed          = @()
+        WouldRemove      = @()
+        Kept             = @()
+        RemovedCount     = 0
+        WouldRemoveCount = 0
+        KeptCount        = 0
+        RefusedCount     = 0
+        SystemDf         = @()
+        OrphanReport     = $null
+    }
+
+    $deadline = (Get-Date) + $Wait
+    $busy = @(Get-BusyFleetRunner -Config $config)
+    while ($busy.Count -and (Get-Date) -lt $deadline) {
+        "Waiting for busy runners: $($busy.RunnerName -join ', ')" | Out-Host
+        Start-Sleep -Seconds $PollSeconds
+        $busy = @(Get-BusyFleetRunner -Config $config)
+    }
+    if ($busy.Count) {
+        $result.Status = 'Busy'
+        $result.BusyRunners = $busy
+        Write-Warning "Not cleaning up: runner(s) busy$(if ($Wait -gt [timespan]::Zero) { " after waiting $Wait" }): $($busy.RunnerName -join ', ')"
+        return [pscustomobject]$result
+    }
+
+    $images = @(Get-FleetImage)
+    $usedIds = [Collections.Generic.HashSet[string]]::new([string[]]@(Get-ContainerImageId))
+    $protectedIds = [Collections.Generic.HashSet[string]]::new([string[]]@(Get-FleetProtectedImageId -Config $config -Image $images))
+    $now = [DateTimeOffset](Get-Date)
+
+    $candidates = @(foreach ($image in $images) {
+            if ($image.Dangling) { [pscustomobject]@{ Image = $image; Kind = 'Dangling' }; continue }
+            if ($selectStale -and $image.Reference) {
+                foreach ($pattern in $StaleCiPattern) {
+                    if ($image.Reference -like $pattern) { [pscustomobject]@{ Image = $image; Kind = 'StaleCi' }; break }
+                }
+            }
+        })
+    $kept = [Collections.Generic.List[object]]::new()
+    $toRemove = [Collections.Generic.List[object]]::new()
+    $label = { param($Image) if ($Image.Reference) { "$($Image.Reference) ($($Image.Id.Substring(0, [math]::Min(19, $Image.Id.Length))))" } else { "dangling $($Image.Id.Substring(0, [math]::Min(19, $Image.Id.Length)))" } }
+    foreach ($candidate in $candidates) {
+        $image = $candidate.Image
+        $keep = $null
+        if ($protectedIds.Contains($image.Id)) { $keep = @('Protected', "the fleet's own runner or cache image") }
+        elseif ($usedIds.Contains($image.Id)) { $keep = @('InUse', 'a container was created from it') }
+        elseif ($candidate.Kind -eq 'StaleCi') {
+            if (-not $image.Created) { $keep = @('AgeUnknown', "its creation time couldn't be read") }
+            else {
+                $age = $now - $image.Created
+                if ($age -le $StaleCiOlderThan) { $keep = @('TooNew', "created $([math]::Round($age.TotalHours, 1)) h ago, not older than $StaleCiOlderThan") }
+            }
+        }
+        if ($keep) {
+            $kept.Add([pscustomobject]@{ Image = (& $label $image); Id = $image.Id; Kind = $candidate.Kind; Category = $keep[0]; Reason = $keep[1] })
+        }
+        else { $toRemove.Add($candidate) }
+    }
+
+    $removed = [Collections.Generic.List[object]]::new()
+    $wouldRemove = [Collections.Generic.List[object]]::new()
+    if ($toRemove.Count) {
+        # Runners were idle when checked; a job may have started since. Check again, just before deleting.
+        $busy = @(Get-BusyFleetRunner -Config $config)
+        if ($busy.Count) {
+            $result.Status = 'Busy'
+            $result.BusyRunners = $busy
+            Write-Warning "Not cleaning up: runner(s) became busy: $($busy.RunnerName -join ', ')"
+            return [pscustomobject]$result
+        }
+    }
+    foreach ($candidate in $toRemove) {
+        $image = $candidate.Image
+        $name = & $label $image
+        $target = $candidate.Kind -eq 'Dangling' ? $image.Id : $image.Reference
+        if (-not $PSCmdlet.ShouldProcess($name, 'docker rmi')) {
+            $wouldRemove.Add([pscustomobject]@{ Image = $name; Id = $image.Id; Kind = $candidate.Kind })
+            continue
+        }
+        $output = @(docker rmi $target 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        if ($LASTEXITCODE) {
+            $reason = "docker rmi refused: $($output | Select-Object -First 1)"
+            $kept.Add([pscustomobject]@{ Image = $name; Id = $image.Id; Kind = $candidate.Kind; Category = 'Refused'; Reason = $reason })
+        }
+        else { $removed.Add([pscustomobject]@{ Image = $name; Id = $image.Id; Kind = $candidate.Kind }) }
+    }
+
+    $df = @(docker system df 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE) { Write-Warning "docker system df failed: $LASTEXITCODE"; $df = @() }
+    $after = Test-FleetDiskSpace -MinFreeGB '0' -DockerRootDir $before.DockerRootDir
+
+    $result.FreeGBAfter = $after.FreeGB
+    $result.Removed = $removed.ToArray()
+    $result.WouldRemove = $wouldRemove.ToArray()
+    $result.Kept = $kept.ToArray()
+    $result.RemovedCount = $removed.Count
+    $result.WouldRemoveCount = $wouldRemove.Count
+    $result.KeptCount = $kept.Count
+    $result.RefusedCount = @($kept | Where-Object Category -EQ 'Refused').Count
+    $result.SystemDf = $df
+
+    $lines = @(
+        "Free disk after: $($after.FreeGB) GB (before: $($before.FreeGB) GB; Windows may free layers a little later)"
+        "Images removed: $($removed.Count)$(if ($wouldRemove.Count) { "; would remove (-WhatIf): $($wouldRemove.Count)" })"
+        "Images kept: $($kept.Count) ($($result.RefusedCount) refused by docker rmi)"
+    )
+    $lines | Out-Host
+    foreach ($item in $kept) { "  kept $($item.Image): $($item.Reason)" | Out-Host }
+    foreach ($item in $wouldRemove) { "  would remove $($item.Image)" | Out-Host }
+    if ($df) { 'docker system df:' | Out-Host; $df | ForEach-Object { "  $_" } | Out-Host }
+
+    if ($IncludeOrphanReport) {
+        if (-not (Test-FleetElevated)) {
+            Write-Warning 'Orphan report skipped: it reads the Docker data root, which needs an elevated session. Rerun as an administrator.'
+            $result.OrphanReport = [pscustomobject]@{ Status = 'SkippedNotElevated' }
+        }
+        else {
+            try {
+                $report = Get-FleetOrphanLayer -DockerRootDir $before.DockerRootDir -Now $now
+                $result.OrphanReport = $report
+                "Layer folders under $($before.DockerRootDir)\windowsfilter: $($report.FolderCount); referenced by images: $($report.ReferencedByImages); by containers: $($report.ReferencedByContainers); orphans: $($report.OrphanCount) ($($report.RecentCount) written in the last $($report.RecentHours) h, marked Recent)" | Out-Host
+                $report.Note | Out-Host
+            }
+            catch {
+                Write-Warning "Orphan report failed: $($_.Exception.Message)"
+                $result.OrphanReport = [pscustomobject]@{ Status = 'Failed'; Error = $_.Exception.Message }
+            }
+        }
+    }
+    [pscustomobject]$result
+}
+
 # Removes one Test-FleetCompose project's containers, volumes and network by name, without its compose environment.
 function Remove-FleetTestProject {
     [CmdletBinding(SupportsShouldProcess)]
@@ -1270,4 +1671,4 @@ function Test-FleetCompose {
 }
 
 Export-ModuleMember -Function Get-FleetConfig, Test-FleetConfig, Install-Compose, Test-FleetDiskSpace, Start-RunnerFleet,
-    Start-RepoRunner, Stop-ActionRunner, Set-RunnerCount, Test-FleetCompose -Alias Start-RepoRunners, Stop-ActionRunners
+    Start-RepoRunner, Stop-ActionRunner, Set-RunnerCount, Invoke-FleetMaintenance, Test-FleetCompose -Alias Start-RepoRunners, Stop-ActionRunners
