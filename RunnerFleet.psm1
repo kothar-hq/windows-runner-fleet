@@ -13,6 +13,8 @@ Set-StrictMode -Version 3.0
 $script:ComposeDir = Join-Path $PSScriptRoot 'compose'
 # The compose files have runner1 ... runner5.
 $script:MaxRunners = 5
+# Runner.PerContainer: the runner image's RUNNER_COUNT takes 1 to 16.
+$script:MaxPerContainer = 16
 
 # The configuration schemas this version reads. A configuration file names its own with SchemaVersion; a breaking
 # change to the schema adds a new number here (and is a new major version of the module, minor while on 0.x).
@@ -46,6 +48,8 @@ $script:EnvironmentOverrides = [ordered]@{
     CACHE_ROOT         = 'Cache.Root'
     DOCKER_PIPE        = 'Docker.Pipe'
     FLEET_MIN_FREE_GB  = 'Disk.MinFreeGB'
+    FLEET_WARN_FREE_GB = 'Disk.WarnFreeGB'
+    FLEET_PER_CONTAINER = 'Runner.PerContainer'
 }
 
 # Settings whose value is a table of the owner's own keys, rather than a section of known settings.
@@ -67,13 +71,13 @@ function Get-FleetDefault {
         Prefix      = 'runner-fleet'
         Project     = 'runner-fleet'
         Runner      = @{
-            Image = ''; Count = 2; NameFormat = '{ComputerName}-runner{N}'; OmitNumberOne = $false
+            Image = ''; Count = 2; NameFormat = '{ComputerName}-runner{N}'; OmitNumberOne = $false; PerContainer = 1
             Labels = @('nanoserver', 'docker'); Group = ''
         }
         Network     = @{ Name = 'runner-fleet'; Subnet = '172.31.250.0/24'; Gateway = '172.31.250.1' }
         Cache       = @{ Enabled = $false; Image = ''; Ip = '172.31.250.10'; Root = 'C:\ProgramData\RunnerFleet\artifact-cache'; BuildContext = '' }
         Docker      = @{ Pipe = '\\.\pipe\docker_engine' }
-        Disk        = @{ MinFreeGB = 20 }
+        Disk        = @{ MinFreeGB = 20; WarnFreeGB = 40 }
         Compose     = @{ Directory = '{LocalAppData}\RunnerFleet\docker-compose' }
         HandStarted = @{ NamePattern = ''; ImagePattern = '' }
         RepoRunners = @{ Count = 2; NamePrefix = '{ComputerName}-{Repository}'; NamePrefixes = @{} }
@@ -234,6 +238,12 @@ function Resolve-FleetConfig {
     if ($omitOne -is [string]) { $omitOne = $omitOne -in 'true', '1', 'yes', '$true' }
     $minFree = 0.0
     try { $minFree = ConvertTo-MinFreeGB "$($setting.Disk.MinFreeGB)" } catch { $problems.Add("Disk.MinFreeGB: $($_.Exception.Message)") }
+    $warnFree = 0.0
+    try { $warnFree = ConvertTo-WarnFreeGB "$($setting.Disk.WarnFreeGB)" } catch { $problems.Add("Disk.WarnFreeGB: $($_.Exception.Message)") }
+    $perContainer = 0
+    if (-not [int]::TryParse("$($runner.PerContainer)", [ref]$perContainer) -or $perContainer -lt 1 -or $perContainer -gt $script:MaxPerContainer) {
+        $problems.Add("Runner.PerContainer is '$($runner.PerContainer)'; it must be 1 to $script:MaxPerContainer")
+    }
 
     # Values
     if ($gh.Scope -notin 'Repo', 'Org') { $problems.Add("GitHub.Scope is '$($gh.Scope)'; it must be Repo or Org") }
@@ -275,7 +285,12 @@ function Resolve-FleetConfig {
             $number = if ($n -eq 1 -and $omitOne) { '' } else { "$n" }
             (Expand-FleetToken $runner.NameFormat $token).Replace('{N}', $number)
         })
+    # With several runners in a container, the extra ones are named <name>-2 ... <name>-<PerContainer>
+    $suffixLength = $perContainer -gt 1 ? "-$perContainer".Length : 0
     foreach ($name in $names) {
+        if ($name.Length -le 64 -and $name.Length + $suffixLength -gt 64) {
+            $problems.Add("runner name '$name' from Runner.NameFormat is too long for Runner.PerContainer ${perContainer}: the extra runners add -2 to -$perContainer, and a name is 64 characters at most")
+        }
         if ($name -notmatch '^[\w.-]{1,64}$') { $problems.Add("runner name '$name' from Runner.NameFormat must be 1 to 64 letters, digits, '.', '_' or '-'") }
     }
     if (@($names | Sort-Object -Unique).Count -ne $names.Count) { $problems.Add("Runner.NameFormat '$($runner.NameFormat)' gives duplicate names: $($names -join ', ')") }
@@ -302,6 +317,7 @@ function Resolve-FleetConfig {
             Project                = $setting.Project
             RunnerImage            = $runner.Image
             RunnerCount            = $count
+            PerContainer           = $perContainer
             RunnerNames            = $names
             RunnerLabels           = $labels -join ','
             RunnerGroup            = "$($runner.Group)"
@@ -315,6 +331,7 @@ function Resolve-FleetConfig {
             CacheBuildContext      = $buildContext
             DockerPipe             = $setting.Docker.Pipe
             MinFreeGB              = $minFree
+            WarnFreeGB             = $warnFree
             ComposeDirectory       = Expand-FleetToken $setting.Compose.Directory $token
             HandStartedNamePattern = Expand-FleetToken $setting.HandStarted.NamePattern $token
             HandStartedImagePattern = $setting.HandStarted.ImagePattern
@@ -341,6 +358,38 @@ function ConvertTo-MinFreeGB {
         throw "the minimum free space '$Value' (-MinFreeGB or FLEET_MIN_FREE_GB) must be a number of GB, 0 or more"
     }
     $parsed
+}
+
+function ConvertTo-WarnFreeGB {
+    <#
+    .SYNOPSIS
+    Parses the free space, in GB, below which a job gets a warning: empty means 40, anything that isn't a number of 0 or more throws.
+    .DESCRIPTION
+    0 turns the warning off. A value at or below the minimum is valid and leaves no warning band: the runner image's
+    hook then reports only the error.
+    #>
+    [CmdletBinding()]
+    [OutputType([double])]
+    param([AllowEmptyString()][AllowNull()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return 40.0 }
+    $parsed = 0.0
+    $ok = [double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)
+    if (-not $ok -or $parsed -lt 0 -or [double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) {
+        throw "the warning level '$Value' (FLEET_WARN_FREE_GB) must be a number of GB, 0 or more (0 turns the warning off)"
+    }
+    $parsed
+}
+
+function Get-RunnerRegistrationName {
+    <#
+    .SYNOPSIS
+    The names one runner container registers: the name, then name-2 ... name-<Count>, as the image's start.ps1 does.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Name, [ValidateRange(1, 16)][int]$Count = 1)
+    $Name
+    for ($number = 2; $number -le $Count; $number++) { "$Name-$number" }
 }
 
 function Assert-FleetDiskSpace {
@@ -384,7 +433,9 @@ function Push-FleetEnvironment {
     $saved = @{}
     foreach ($name in $Environment.Keys) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
-        [Environment]::SetEnvironmentVariable($name, $(if ($null -eq $Environment[$name]) { $null } else { "$($Environment[$name])" }))
+        # [NullString]::Value, not $null: PowerShell turns $null into an empty string, which sets the variable to empty
+        # instead of removing it, and a compose variable that is unset is not the same as one that is empty.
+        [Environment]::SetEnvironmentVariable($name, $(if ($null -eq $Environment[$name]) { [NullString]::Value } else { "$($Environment[$name])" }))
     }
     $saved
 }
@@ -396,7 +447,7 @@ function Pop-FleetEnvironment {
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Saved)
-    foreach ($name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $Saved[$name]) }
+    foreach ($name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $(if ($null -eq $Saved[$name]) { [NullString]::Value } else { $Saved[$name] })) }
 }
 
 function Get-FleetComposeEnvironment {
@@ -421,6 +472,9 @@ function Get-FleetComposeEnvironment {
         RUNNER_GROUP      = $Config.RunnerGroup
         DOCKER_PIPE       = $Config.DockerPipe
         FLEET_MIN_FREE_GB = "$($Config.MinFreeGB)"
+        FLEET_WARN_FREE_GB = "$($Config.WarnFreeGB)"
+        # Only above 1: with one runner per container, the container's environment stays as it was before PerContainer.
+        RUNNER_COUNT      = $Config.PerContainer -gt 1 ? "$($Config.PerContainer)" : $null
     }
     for ($n = 1; $n -le $script:MaxRunners; $n++) { $environment["RUNNER_NAME_$n"] = $Config.RunnerNames[$n - 1] }
     $environment
@@ -483,6 +537,10 @@ function Get-RunnerContainer {
     <#
     .SYNOPSIS
     The running runner containers Stop-ActionRunner selects, with each one's registration name and GitHub target.
+    .DESCRIPTION
+    A container with RUNNER_COUNT above 1 runs several runners: RunnerNames has every name it registers (name, name-2 ...),
+    and a container is busy while any of them is. The count comes from the container's own environment, so it is right
+    for containers started by hand and for those a configuration with another Runner.PerContainer started earlier.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -511,7 +569,19 @@ function Get-RunnerContainer {
         $runnerName = ($envVars | Where-Object { $_ -like 'RUNNER_NAME=*' } | Select-Object -First 1) -replace '^RUNNER_NAME=', ''
         $url = ($envVars | Where-Object { $_ -like 'RUNNER_URL=*' } | Select-Object -First 1) -replace '^RUNNER_URL=', ''
         $runnerTarget = if ($url -match '^https://github\.com/([^/]+(?:/[^/]+?)?)/?$') { $Matches[1] } else { $DefaultTarget }
-        [pscustomobject]@{ Container = $name; Image = $image; RunnerName = $runnerName ? $runnerName : $name; Repo = $runnerTarget }
+        # An unreadable RUNNER_COUNT counts as 1: the image refuses to start with one, so there is only the one name to ask about.
+        $countText = ($envVars | Where-Object { $_ -like 'RUNNER_COUNT=*' } | Select-Object -First 1) -replace '^RUNNER_COUNT=', ''
+        $runnerCount = 0
+        if (-not [int]::TryParse("$countText", [ref]$runnerCount) -or $runnerCount -lt 1 -or $runnerCount -gt $script:MaxPerContainer) { $runnerCount = 1 }
+        $registered = $runnerName ? $runnerName : $name
+        [pscustomobject]@{
+            Container   = $name
+            Image       = $image
+            RunnerName  = $registered
+            RunnerCount = $runnerCount
+            RunnerNames = @(Get-RunnerRegistrationName -Name $registered -Count $runnerCount)
+            Repo        = $runnerTarget
+        }
     }
 }
 
@@ -531,6 +601,71 @@ function Get-RunnerBusyMap {
         foreach ($line in $json) { $r = $line | ConvertFrom-Json; $map["$one/$($r.name)"] = [bool]$r.busy }
     }
     $map
+}
+
+function Test-RunnerContainerBusy {
+    <#
+    .SYNOPSIS
+    Whether GitHub reports any runner of a container busy: its own name, or (with RUNNER_COUNT above 1) name-2 and on.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)]$Runner, [Parameter(Mandatory)][hashtable]$Busy)
+    foreach ($name in $Runner.RunnerNames) { if ($Busy["$($Runner.Repo)/$name"]) { return $true } }
+    $false
+}
+
+function Get-OnlineRunnerName {
+    <#
+    .SYNOPSIS
+    The registration names of the runners GitHub reports online in a repository (owner/name) or an organization.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Target)
+    $endpoint = if ($Target.Contains('/')) { "repos/$Target" } else { "orgs/$Target" }
+    $names = gh api "$endpoint/actions/runners" --paginate --jq '.runners[] | select(.status == "online") | .name'
+    if ($LASTEXITCODE) { throw "listing the runners of $Target failed: $LASTEXITCODE" }
+    @($names | Where-Object { $_ })
+}
+
+function Assert-RunnerRegistration {
+    <#
+    .SYNOPSIS
+    Waits until every runner a container is expected to register is online in GitHub, or throws naming the image.
+    .DESCRIPTION
+    With Runner.PerContainer above 1, each container should register PerContainer runners. An image that predates
+    RUNNER_COUNT ignores it and registers one, so the fleet would be a fraction of the size the configuration says. The
+    check counts the expected names (name, name-2 ...) that are online, and fails when fewer than PerContainer times
+    the number of containers appear within the timeout (PLT-0003). It never stops or removes the containers.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Target,
+        [Parameter(Mandatory)][string[]]$Name,
+        [Parameter(Mandatory)][string]$Image,
+        [Parameter(Mandatory)][int]$PerContainer,
+        [int]$TimeoutSeconds = 180,
+        [int]$PollSeconds = 5
+    )
+    $expected = @($Name | ForEach-Object { Get-RunnerRegistrationName -Name $_ -Count $PerContainer })
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $online = @(Get-OnlineRunnerName -Target $Target)
+        $found = @($expected | Where-Object { $online -contains $_ })
+        if ($found.Count -ge $expected.Count) {
+            "Registered $($found.Count) runner(s) in $Target ($PerContainer per container)." | Out-Host
+            return
+        }
+        if ((Get-Date) -ge $deadline) {
+            $missing = @($expected | Where-Object { $online -notcontains $_ })
+            throw ("image $Image registered only $($found.Count) of the $($expected.Count) runners expected in $Target " +
+                "($PerContainer per container, $(@($Name).Count) container(s)) within $TimeoutSeconds seconds; not online: $($missing -join ', '). " +
+                "An image too old for RUNNER_COUNT registers one runner per container: use a newer image, or set Runner.PerContainer to 1. " +
+                'The containers are left running.')
+        }
+        Start-Sleep -Seconds $PollSeconds
+    }
 }
 
 function Get-BusyFleetRunner {
@@ -557,7 +692,7 @@ function Get-BusyFleetRunner {
     $runners = @($found.Values)
     if (-not $runners) { return }
     $busy = Get-RunnerBusyMap -Repo @($runners.Repo | Sort-Object -Unique)
-    $runners | Where-Object { $busy["$($_.Repo)/$($_.RunnerName)"] }
+    $runners | Where-Object { Test-RunnerContainerBusy -Runner $_ -Busy $busy }
 }
 
 function Test-FleetElevated {
@@ -877,7 +1012,14 @@ function Start-RunnerFleet {
     refuses to start when Docker's data-root drive has less than the minimum free space (unless -SkipDiskCheck),
     creates the cache's host folders, gets a registration token at run time, and runs compose up --wait. The runners
     register with --replace, so they take over the names of the runners they replace, and get the minimum as
-    FLEET_MIN_FREE_GB for their job-started hook. The token is set for the compose call only, and never stored.
+    FLEET_MIN_FREE_GB and FLEET_WARN_FREE_GB for their job-started hook. The token is set for the compose call only, and
+    never stored.
+
+    With Runner.PerContainer above 1, each container runs that many runners (RUNNER_COUNT, named <name>, <name>-2 ...).
+    After compose up it waits for them all to register, and throws, naming the image, if fewer appear within
+    -RegistrationTimeoutSeconds: an image too old for RUNNER_COUNT registers one runner per container (PLT-0003).
+    Lowering PerContainer recreates the containers but leaves the extra runners registered in GitHub: remove them
+    under Settings, Actions, Runners.
     .PARAMETER ConfigPath
     The fleet's configuration file. Defaults to $env:RUNNER_FLEET_CONFIG.
     .PARAMETER Repo
@@ -896,6 +1038,10 @@ function Start-RunnerFleet {
     A docker compose binary. Defaults to Install-Compose's.
     .PARAMETER MinFreeGB
     Overrides Disk.MinFreeGB: the least free GB on Docker's data-root drive.
+    .PARAMETER PerContainer
+    Overrides Runner.PerContainer: how many runners each container runs, 1 to 16.
+    .PARAMETER RegistrationTimeoutSeconds
+    How long to wait, after compose up, for every runner of a PerContainer above 1 to register. 0 checks once.
     .PARAMETER SkipDiskCheck
     Start even when the drive is below the minimum. The runners' job hook still checks before each job.
     .PARAMETER RegistrationToken
@@ -909,6 +1055,8 @@ function Start-RunnerFleet {
     param(
         [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repo,
         [ValidateRange(1, 5)][int]$Count,
+        [ValidateRange(1, 16)][int]$PerContainer,
+        [ValidateRange(0, 3600)][int]$RegistrationTimeoutSeconds = 180,
         [string]$NamePrefix,
         [string]$RunnerImage,
         [string]$CacheImage,
@@ -922,6 +1070,7 @@ function Start-RunnerFleet {
     $override = @{
         'Runner.Image'   = $RunnerImage ? $RunnerImage : $null
         'Runner.Count'   = $Count ? $Count : $null
+        'Runner.PerContainer' = $PerContainer ? $PerContainer : $null
         'Cache.Image'    = $CacheImage ? $CacheImage : $null
         'Cache.Root'     = $CacheRoot ? $CacheRoot : $null
         'Disk.MinFreeGB' = $MinFreeGB ? $MinFreeGB : $null
@@ -954,6 +1103,10 @@ function Start-RunnerFleet {
     }
     Invoke-ComposeUp -ComposeExe $ComposeExe -ComposeArgument $composeArgs -Service $services `
         -Environment (Get-FleetComposeEnvironment $config) -Target $config.Target -Token $RegistrationToken
+    if ($config.PerContainer -gt 1) {
+        Assert-RunnerRegistration -Target $config.Target -Name $names -Image $config.RunnerImage -PerContainer $config.PerContainer `
+            -TimeoutSeconds $RegistrationTimeoutSeconds
+    }
 }
 
 function Start-RepoRunner {
@@ -966,7 +1119,8 @@ function Start-RepoRunner {
     started it) and get the cache's address. The project is named after the repository, with the configured Prefix
     added if it doesn't already start with it. It gets a registration token at run time and runs compose up --wait.
     The runners register with --replace. Like Start-RunnerFleet, it refuses to start below the minimum free space on
-    Docker's data-root drive, unless -SkipDiskCheck.
+    Docker's data-root drive, unless -SkipDiskCheck. With Runner.PerContainer above 1 it runs that many runners per
+    container and waits for them to register, as Start-RunnerFleet does (PLT-0003).
     .PARAMETER Repo
     The repository, owner/name.
     .PARAMETER ConfigPath
@@ -988,6 +1142,10 @@ function Start-RepoRunner {
     A docker compose binary. Defaults to Install-Compose's.
     .PARAMETER MinFreeGB
     Overrides Disk.MinFreeGB.
+    .PARAMETER PerContainer
+    Overrides Runner.PerContainer: how many runners each container runs, 1 to 16.
+    .PARAMETER RegistrationTimeoutSeconds
+    How long to wait, after compose up, for every runner of a PerContainer above 1 to register. 0 checks once.
     .PARAMETER SkipDiskCheck
     Start even when the drive is below the minimum.
     .PARAMETER RegistrationToken
@@ -1002,6 +1160,8 @@ function Start-RepoRunner {
     param(
         [Parameter(Mandatory)][ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repo,
         [ValidateRange(1, 5)][int]$Count,
+        [ValidateRange(1, 16)][int]$PerContainer,
+        [ValidateRange(0, 3600)][int]$RegistrationTimeoutSeconds = 180,
         [string]$Project,
         [string]$NamePrefix,
         [string]$RunnerImage,
@@ -1015,6 +1175,7 @@ function Start-RepoRunner {
     )
     $config = Get-FleetConfig -Path $ConfigPath -Override @{
         'Runner.Image'   = $RunnerImage ? $RunnerImage : $null
+        'Runner.PerContainer' = $PerContainer ? $PerContainer : $null
         'Network.Name'   = $Network ? $Network : $null
         'Cache.Ip'       = $CacheIp ? $CacheIp : $null
         'Disk.MinFreeGB' = $MinFreeGB ? $MinFreeGB : $null
@@ -1056,9 +1217,15 @@ function Start-RepoRunner {
         RUNNER_GROUP       = ''
         DOCKER_PIPE        = $config.DockerPipe
         FLEET_MIN_FREE_GB  = "$min"
+        FLEET_WARN_FREE_GB = "$($config.WarnFreeGB)"
+        RUNNER_COUNT       = $config.PerContainer -gt 1 ? "$($config.PerContainer)" : $null
     }
     Invoke-ComposeUp -ComposeExe $ComposeExe -ComposeArgument $composeArgs -Service $services -Environment $environment `
         -Target $Repo -Token $RegistrationToken
+    if ($config.PerContainer -gt 1) {
+        Assert-RunnerRegistration -Target $Repo -Name $names -Image $config.RunnerImage -PerContainer $config.PerContainer `
+            -TimeoutSeconds $RegistrationTimeoutSeconds
+    }
 }
 
 function Stop-ActionRunner {
@@ -1073,7 +1240,8 @@ function Stop-ActionRunner {
 
     For each one it reads the runner's registration name (RUNNER_NAME, or the container name) and its repository or
     organization (RUNNER_URL, or -Repo), and stops the container with docker stop once GitHub reports that runner
-    idle, so no job is cut off. Runners GitHub doesn't know count as idle. Runners still busy after -DrainMinutes are
+    idle, so no job is cut off. A container that runs several runners (RUNNER_COUNT above 1, named <name>, <name>-2 ...)
+    counts as busy while any one of them is, since stopping it ends every runner's job. Runners GitHub doesn't know count as idle. Runners still busy after -DrainMinutes are
     left running, and it throws, unless -Force, which stops them anyway.
 
     Containers are only stopped, not removed, so a rollback can inspect them. -Remove deletes them as well.
@@ -1158,7 +1326,8 @@ function Stop-ActionRunner {
     while ($pending.Count) {
         $busy = Get-RunnerBusyMap -Repo @($pending.Repo | Sort-Object -Unique)
         foreach ($target in @($pending)) {
-            if ($busy["$($target.Repo)/$($target.RunnerName)"]) { continue }
+            # A container with several runners is busy while any of them is: stopping it ends every runner's job.
+            if (Test-RunnerContainerBusy -Runner $target -Busy $busy) { continue }
             $results.Add((& $stopOne $target '' $StopTimeoutSeconds $Remove.IsPresent))
             [void]$pending.Remove($target)
         }
@@ -1186,7 +1355,8 @@ function Set-RunnerCount {
     starts), keeps runner1 to runner<Count> running and stops the rest:
 
     - Runners above -Count are stopped with Stop-ActionRunner -Container, which waits until GitHub reports each one
-      idle, so no job is cut off (-DrainMinutes, -Force).
+      idle, so no job is cut off (-DrainMinutes, -Force). With Runner.PerContainer above 1, a container is idle only
+      when every runner in it is.
     - Stopped runners at or below -Count are started again with docker start. They are still registered with
       GitHub, so no token is needed. Starting is refused when Docker's data-root drive has less than the minimum
       free space, unless -SkipDiskCheck. Stopping never checks.

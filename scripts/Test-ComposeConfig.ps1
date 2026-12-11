@@ -39,3 +39,30 @@ foreach ($files in $combinations) {
     if ($LASTEXITCODE) { throw "$($files -join ' + ') is not valid: $LASTEXITCODE" }
     "valid: $($files -join ' + ')" | Out-Host
 }
+
+# What the runners get, as rendered: the free-space levels, and RUNNER_COUNT only when Runner.PerContainer is above 1. With
+# one runner per container the variable is absent, so the container's environment is what it was before PerContainer.
+function Write-ComposeVariable([hashtable]$Variable) {
+    foreach ($name in $Variable.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $(if ($null -eq $Variable[$name]) { [NullString]::Value } else { [string]$Variable[$name] }))
+    }
+}
+
+foreach ($perContainer in 1, 3) {
+    $perConfig = Get-FleetConfig -Path $ConfigPath -Override @{ 'Runner.PerContainer' = $perContainer; 'Disk.WarnFreeGB' = '55' }
+    $perEnvironment = & $module { param($c) Get-FleetComposeEnvironment $c } $perConfig
+    $perEnvironment.RUNNER_NAME_PREFIX = "$($config.Project)-repo"
+    Write-ComposeVariable $perEnvironment
+    foreach ($file in 'compose.yaml', 'compose.runners.yaml') {
+        $rendered = & $ComposeExe -f (Join-Path $compose $file) config --format json | ConvertFrom-Json
+        if ($LASTEXITCODE) { throw "$file did not render: $LASTEXITCODE" }
+        foreach ($service in $rendered.services.PSObject.Properties | Where-Object { $_.Name -like 'runner*' }) {
+            $variables = $service.Value.environment
+            if ($variables.FLEET_WARN_FREE_GB -ne '55') { throw "$file $($service.Name): FLEET_WARN_FREE_GB is '$($variables.FLEET_WARN_FREE_GB)', not 55" }
+            if ($variables.FLEET_MIN_FREE_GB -ne "$($perConfig.MinFreeGB)") { throw "$file $($service.Name): FLEET_MIN_FREE_GB is '$($variables.FLEET_MIN_FREE_GB)'" }
+            $expected = $perContainer -gt 1 ? "$perContainer" : $null
+            if ($variables.RUNNER_COUNT -ne $expected) { throw "$file $($service.Name): RUNNER_COUNT is '$($variables.RUNNER_COUNT)', not '$expected' for PerContainer $perContainer" }
+        }
+        "rendered: $file with PerContainer $perContainer" | Out-Host
+    }
+}

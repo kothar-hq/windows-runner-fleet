@@ -340,6 +340,35 @@ class TestDiskProbe:
         env = load_compose(file)["services"][runner]["environment"]
         assert env["FLEET_MIN_FREE_GB"] == "${FLEET_MIN_FREE_GB:-20}"
 
+    def test_gets_the_warning_level(self, file: str, runner: str) -> None:
+        env = load_compose(file)["services"][runner]["environment"]
+        assert env["FLEET_WARN_FREE_GB"] == "${FLEET_WARN_FREE_GB:-40}", "the same default as the image's hook (OP-0002)"
+
+    def test_gets_runner_count_only_when_the_module_sets_it(self, file: str, runner: str) -> None:
+        env = load_compose(file)["services"][runner]["environment"]
+        # A null value: Compose takes it from the environment and leaves it out when unset, so one runner per container
+        # (where the module sets nothing) renders the environment it always had. A ":-1" default would change it.
+        assert "RUNNER_COUNT" in env and env["RUNNER_COUNT"] is None
+
+
+@pytest.mark.parametrize("file", RUNNER_FILES)
+def test_runner_files_pass_the_same_free_space_and_count_settings(file: str) -> None:
+    envs = {name: load_compose(file)["services"][name]["environment"] for name in RUNNERS}
+    for variable in ("FLEET_MIN_FREE_GB", "FLEET_WARN_FREE_GB", "RUNNER_COUNT"):
+        assert len({repr(env.get(variable, "<missing>")) for env in envs.values()}) == 1, f"{file}: {variable} differs"
+
+
+def test_ci_runner_reports_the_warning_level() -> None:
+    command = " ".join(CI["services"]["runner1"]["entrypoint"])
+    assert "FLEET_WARN_FREE_GB" in command
+
+
+def test_module_gets_the_environment_variables_from_one_place() -> None:
+    body = _function("Get-FleetComposeEnvironment")
+    for variable in ("FLEET_WARN_FREE_GB", "RUNNER_COUNT"):
+        assert variable in body, f"Get-FleetComposeEnvironment must set {variable} for the compose files"
+    assert "-gt 1" in body, "RUNNER_COUNT is set only above one runner per container"
+
 
 @pytest.mark.parametrize("file", RUNNER_FILES)
 def test_probe_is_a_named_volume_of_the_project(file: str) -> None:
