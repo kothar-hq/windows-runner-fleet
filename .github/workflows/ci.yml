@@ -1,7 +1,7 @@
 name: ci
 
 # Everything runs on GitHub-hosted runners (no self-hosted leg: see SEC-0001). Markdown and ADRs are checked by the
-# template's markdown-lint.yml and adr-governance.yml.
+# template's markdown-lint.yml and adr-governance.yml (the ADR validator is scripts/Test-Adr.ps1, PLT-0003).
 on:
   pull_request:
   push:
@@ -23,8 +23,7 @@ env:
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
   PSSCRIPTANALYZER_VERSION: 1.25.0
   PESTER_VERSION: 5.7.1
-  UV_PYTHON: '3.14'
-  UV_PYTHON_PREFERENCE: only-managed
+  POWERSHELL_YAML_VERSION: 0.4.12
 
 jobs:
   lint:
@@ -48,16 +47,6 @@ jobs:
           Install-Module PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION -Force -Scope CurrentUser
           ./scripts/Invoke-ScriptAnalyzer.ps1
 
-  pytest:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: The compose files' safety rules
-        run: uv run --frozen pytest
 
   pester:
     runs-on: windows-latest
@@ -69,6 +58,11 @@ jobs:
       - name: Install Pester
         shell: pwsh
         run: Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Force -Scope CurrentUser -SkipPublisherCheck
+      # tests/ComposeFiles.Tests.ps1 reads the compose files' YAML with powershell-yaml (PLT-0003)
+      - name: Install powershell-yaml
+        shell: pwsh
+        run: Install-PSResource powershell-yaml -Version $env:POWERSHELL_YAML_VERSION -Repository PSGallery -TrustRepository
+      # Includes the compose files' safety rules (tests/ComposeFiles.Tests.ps1) and the ADR validator's tests
       - name: Pester
         shell: pwsh
         run: |
@@ -203,7 +197,7 @@ jobs:
   # The one required status check: every job above passed, or (the end-to-end test) was skipped.
   ci:
     if: always()
-    needs: [lint, pytest, pester, pack, changes, compose-config, compose-e2e]
+    needs: [lint, pester, pack, changes, compose-config, compose-e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

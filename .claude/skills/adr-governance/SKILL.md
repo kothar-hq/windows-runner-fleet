@@ -21,5 +21,5 @@ description: Create, validate, and supersede categorized ADRs with immutable-mai
 ## Validate
 
 ```sh
-python3 scripts/validate-adrs.py
+pwsh -NoProfile -File scripts/Test-Adr.ps1
 ```

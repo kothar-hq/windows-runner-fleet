@@ -38,7 +38,7 @@ The tests fail with a clear message if the module is missing and never install i
 
 ### One Pester test per pytest case, same assertions
 
-Every pytest case becomes one Pester `It` with the same assertion. Parametrised tests become `-ForEach` data; the `TestRunner`, `TestRepoRunner` and `TestDiskProbe` classes become `Context` blocks per runner. PowerShell's `-eq`, `-match` and `-contains` ignore case, so the ported tests use the case-sensitive operators (`-ceq`, `-cmatch`, `-ccontains`) and `Should -BeExactly`, to keep Python's exactness. The counts must match: **136 before, 136 after** (the final PR body states the count Pester reports).
+Every pytest case becomes one Pester `It` with the same assertion. Parametrised tests become `-ForEach` data; the `TestRunner`, `TestRepoRunner` and `TestDiskProbe` classes become `Context` blocks per runner. PowerShell's `-eq`, `-match` and `-contains` ignore case, so the ported tests use the case-sensitive operators (`-ceq`, `-cmatch`, `-ccontains`) and `Should -BeExactly`, to keep Python's exactness. The counts must match: **136 before, 136 after** (the final PR body states the count Pester reports). PLT-0003's pull request (#13) merged first and added 5 pytest functions (24 cases: the warning level and RUNNER_COUNT for each of the 10 runner services, the same settings across a file's runners for 2 files, the CI runner's report, and `Get-FleetComposeEnvironment`), so the rebase ported them too: **160 before, 160 after**.
 
 | pytest function | Cases | Pester block |
 | --- | --- | --- |
@@ -108,22 +108,22 @@ It takes `-RepositoryRoot` (default: this repository), runs git through a proces
 
 ### Phase 1: plan and ADR
 
-- [ ] **author**: write this plan and PLT-0004, update the ADR index. Accept: `npx -y markdownlint-cli@0.50.0 --dot '**/*.md'` and `scripts/Test-Adr.ps1`'s rules pass (the Python validator, run once before it is removed, passes).
+- [x] **author**: write this plan and PLT-0004, update the ADR index. Accept: `npx -y markdownlint-cli@0.50.0 --dot '**/*.md'` passes. (The Python validator fails on a Windows host before any change: it decodes `git show` output with the console code page and compares it with UTF-8 files, so the em dash in `**Supersedes:** —` differs. On Linux CI it passes. `Test-Adr.ps1` decodes git output as UTF-8 and has no such failure.)
 
 ### Phase 2: the ADR validator
 
-- [ ] **author**: write `scripts/Test-Adr.ps1` and `tests/Adr.Tests.ps1`. Accept: Pester passes, with failing fixtures for each rule, and `./scripts/Test-Adr.ps1` prints `ADR validation passed` with exit code 0 on this branch.
-- [ ] **author**: point `adr-governance.yml`, the Makefile, `lint.md`, the ADR skill and the pull request template at it. Accept: no reference to `validate-adrs.py` remains.
+- [x] **author**: write `scripts/Test-Adr.ps1` and `tests/Adr.Tests.ps1` (35 cases). Accept: Pester passes, with failing fixtures for each rule, and `./scripts/Test-Adr.ps1` prints `ADR validation passed` with exit code 0 on this branch.
+- [x] **author**: point `adr-governance.yml`, the Makefile, `lint.md`, the ADR skill and the pull request template at it. Accept: no reference to `validate-adrs.py` remains.
 
 ### Phase 3: the compose rules
 
-- [ ] **author**: write `tests/ComposeFiles.Tests.ps1`, porting every case. Accept: Pester reports 136 passing cases from this file, the same as pytest reported before; a deliberate edit to a compose file (for example a missing `isolation: process`) fails the matching test.
-- [ ] **author**: update `ci.yml`. Accept: `actionlint` is clean, the `ci` job's `needs` has no `pytest`, and the `pester` job installs `powershell-yaml` at the pinned version.
+- [x] **author**: write `tests/ComposeFiles.Tests.ps1` and its helpers, `tests/ComposeFiles.Helpers.ps1`, porting every case. Accept: Pester reports 136 passing cases from this file, the same as pytest reported before; a deliberate edit to a compose file (for example a missing `isolation: process`) fails the matching test.
+- [x] **author**: update `ci.yml`. Accept: `actionlint` is clean, the `ci` job's `needs` has no `pytest`, and the `pester` job installs `powershell-yaml` at the pinned version.
 
 ### Phase 4: remove Python
 
-- [ ] **author**: delete the Python files, `pyproject.toml`, `uv.lock` and the Dependabot `uv` entry; update README, `CLAUDE.md`, `AGENTS.md`, `.gitignore` and `.markdownlintignore`. Accept: `git grep -i -E 'python|pytest|uv run|uv\.lock|pyproject|setup-uv|\.venv'` finds only this plan and PLT-0004.
-- [ ] **author**: run the analyzers. Accept: `./scripts/Invoke-ScriptAnalyzer.ps1` reports no findings; `Invoke-Pester -Path ./tests` passes; markdownlint passes.
+- [x] **author**: delete the Python files, `pyproject.toml`, `uv.lock` and the Dependabot `uv` entry; update README, `CLAUDE.md`, `AGENTS.md`, `.gitignore` and `.markdownlintignore`. Accept: `git grep -i -E 'python|pytest|uv run|uv\.lock|pyproject|setup-uv|venv'` finds only this plan, PLT-0004 and the "no Python" rule in `CLAUDE.md` and `AGENTS.md`.
+- [x] **author**: run the analyzers. Accept: `./scripts/Invoke-ScriptAnalyzer.ps1` reports no findings; `Invoke-Pester -Path ./tests` passes; markdownlint passes.
 
 ### Phase 5: merge
 

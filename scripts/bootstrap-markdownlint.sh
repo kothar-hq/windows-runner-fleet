@@ -16,7 +16,6 @@ if [ ! -f .markdownlintignore ]; then
   cat > .markdownlintignore <<'TXT'
 node_modules/
 .git/
-.venv/
 dist/
 build/
 coverage/
