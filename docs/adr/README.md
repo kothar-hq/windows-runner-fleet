@@ -32,4 +32,5 @@ ADRs capture significant decisions. They explain why, not just what.
 | Platform | [PLT-0001](platform/PLT-0001-runners-are-windows-containers-on-the-host-docker-pipe-under-compose.md) | Runners are Windows containers on the host's Docker pipe, under Compose | Accepted | 2026-12-10 |
 | Platform | [PLT-0002](platform/PLT-0002-the-fleet-is-configured-per-owner.md) | The fleet is configured per owner | Accepted | 2026-12-10 |
 | Platform | [PLT-0003](platform/PLT-0003-several-runners-per-container-are-drained-as-one-unit-and-verified-after-start.md) | Several runners per container are drained as one unit and verified after start | Accepted | 2026-12-11 |
+| Platform | [PLT-0004](platform/PLT-0004-the-repository-uses-powershell-only.md) | The repository uses PowerShell only | Accepted | 2026-12-11 |
 | Security | [SEC-0001](security/SEC-0001-security-model.md) | Security model | Accepted | 2026-12-10 |
