@@ -34,6 +34,11 @@ x-runner-env: &runner-env
   RUNNER_GROUP: ${RUNNER_GROUP:-}
   # The job-started hook fails a job when the probe shows less than this many GB free; 0 turns it off.
   FLEET_MIN_FREE_GB: ${FLEET_MIN_FREE_GB:-20}
+  # Below this, and above the minimum, the hook warns instead of failing; 0 turns the warning off (OP-0002).
+  FLEET_WARN_FREE_GB: ${FLEET_WARN_FREE_GB:-40}
+  # Runners per container (PLT-0003). No value, so a null that compose takes from the environment, and leaves out when
+  # it isn't set: the module sets it only above 1, so a fleet with one runner per container has the environment it always had.
+  RUNNER_COUNT:
   # For builds that use the cache (follow-up in ADR 0015): docker build --network $ARTIFACT_CACHE_NETWORK
   ARTIFACT_CACHE_IP: ${CACHE_IP:-172.31.250.10}
   ARTIFACT_CACHE_NETWORK: ${FLEET_NETWORK:?set FLEET_NETWORK}

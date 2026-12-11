@@ -36,7 +36,7 @@ services:
         curl.exe -fsS -m 10 -o NUL https://api.github.com; if ($$LASTEXITCODE) { exit 12 };
         'github reachable';
         if (-not (Test-Path C:\fleet-disk-probe)) { 'no disk probe at C:\fleet-disk-probe'; exit 13 };
-        "disk probe mounted, FLEET_MIN_FREE_GB=$${env:FLEET_MIN_FREE_GB}";
+        "disk probe mounted, FLEET_MIN_FREE_GB=$${env:FLEET_MIN_FREE_GB}, FLEET_WARN_FREE_GB=$${env:FLEET_WARN_FREE_GB}";
         'runner check passed'
 
 volumes:

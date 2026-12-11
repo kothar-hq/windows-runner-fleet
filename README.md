@@ -139,7 +139,8 @@ An unknown key is an error, so a typo can't silently leave a default in place. A
 | `Prefix` | `runner-fleet` | `FLEET_PREFIX` | Every compose project the module starts, scales or stops starts with this. Containers outside it are never touched. |
 | `Project` | `runner-fleet` | `FLEET_PROJECT` | The fleet's compose project. Must start with `Prefix`. |
 | `Runner.Image` | required | `RUNNER_IMAGE` | The runner image, already on the host |
-| `Runner.Count` | `2` | `FLEET_RUNNER_COUNT` | Runners to start, 1 to 5 |
+| `Runner.Count` | `2` | `FLEET_RUNNER_COUNT` | Containers to start, 1 to 5 |
+| `Runner.PerContainer` | `1` | `FLEET_PER_CONTAINER` | Runners in each container, 1 to 16, passed as `RUNNER_COUNT`. Needs a runner image that supports it. See [Several runners per container](#several-runners-per-container). |
 | `Runner.NameFormat` | `{ComputerName}-runner{N}` | | Registration names. `{N}` is the runner's number; `{ComputerName}`, `{Owner}` and `{Repository}` are filled in. |
 | `Runner.OmitNumberOne` | `$false` | | Leave `{N}` empty for the first runner (`host-nano`, `host-nano2` ...) |
 | `Runner.Labels` | `nanoserver`, `docker` | `RUNNER_LABELS` (comma-separated) | Labels besides `self-hosted`, `Windows` and `X64` |
@@ -153,6 +154,7 @@ An unknown key is an error, so a typo can't silently leave a default in place. A
 | `Cache.BuildContext` | none | | Folder `Test-FleetCompose` builds the cache image from, relative to the configuration file |
 | `Docker.Pipe` | `\\.\pipe\docker_engine` | `DOCKER_PIPE` | The host's Docker engine pipe |
 | `Disk.MinFreeGB` | `20` | `FLEET_MIN_FREE_GB` | Least free space on Docker's data-root drive to start runners, and for each job to start. `0` turns it off. |
+| `Disk.WarnFreeGB` | `40` | `FLEET_WARN_FREE_GB` | Free space below which a job still runs but gets a `Low disk space` warning, passed to each runner as `FLEET_WARN_FREE_GB`. `0` turns the warning off. At or below `Disk.MinFreeGB` there is no warning band. Checked like `Disk.MinFreeGB`: a number of GB, 0 or more. |
 | `Compose.Directory` | `{LocalAppData}\RunnerFleet\docker-compose` | | Where `Install-Compose` keeps the binary |
 | `HandStarted.NamePattern`, `HandStarted.ImagePattern` | none | | Runners started by hand, outside compose, that `Stop-ActionRunner` may drain and stop |
 | `RepoRunners.Count` | `2` | | Default `-Count` for `Start-RepoRunner` |
@@ -175,12 +177,22 @@ An organization's fleet, with no cache, on a second Docker engine:
 }
 ```
 
+## Several runners per container
+
+A runner takes one job at a time. `Runner.PerContainer` (or `-PerContainer`, or `FLEET_PER_CONTAINER`) runs several in each container: the module passes it to the runner image as `RUNNER_COUNT`, and the container registers `<name>`, `<name>-2` ... `<name>-<n>`, where `<name>` is the registration name from `Runner.NameFormat` (or `Start-RepoRunner`'s prefix and number). `Runner.Count` is then the number of containers, so `Runner.Count = 2` with `Runner.PerContainer = 3` is six runners. The default, 1, passes nothing and changes nothing. [PLT-0003](docs/adr/platform/PLT-0003-several-runners-per-container-are-drained-as-one-unit-and-verified-after-start.md) records the decisions.
+
+- **Draining.** Stopping a container ends every runner's job in it, so `Stop-ActionRunner` (and `Set-RunnerCount` and `Invoke-FleetMaintenance`, which use the same check) treat a container as busy while any one of its runners is busy in GitHub. They read `RUNNER_NAME` and `RUNNER_COUNT` from the container itself and ask about each name it registers. A container is never stopped mid-job, except with `-Force` after the drain time.
+- **Old images.** After `compose up`, `Start-RunnerFleet` and `Start-RepoRunner` wait for every expected runner to be online in GitHub (`-RegistrationTimeoutSeconds`, default 180; 0 checks once). If fewer than `PerContainer` times the number of containers register, they fail naming the image: an image too old for `RUNNER_COUNT` ignores it and registers one runner per container. The containers are left running. Use a current `zippy1981/windows-nano-gh-runner`, or set `Runner.PerContainer` to 1.
+- **Lowering it leaves registrations behind.** Recreating a container with a lower `PerContainer` starts fewer runners, but the ones it no longer starts stay registered in GitHub, offline, until you remove them under the repository's (or organization's) **Settings, Actions, Runners**. The module never deletes runners.
+- **Changing it recreates the containers**, which ends their jobs. Drain first: `Set-RunnerCount -Count 0`, then start again with the new setting.
+- A registration name has to leave room for the `-2` to `-16` suffix inside GitHub's 64 characters; the configuration check says when it doesn't.
+
 ## Free disk space
 
 When Docker's data-root drive fills up, builds and runners fail with "not enough space" and HNS errors. Two checks guard against it, and neither ever deletes anything:
 
 - `Start-RunnerFleet`, `Start-RepoRunner` and `Set-RunnerCount` (when it starts runners) refuse below `Disk.MinFreeGB`. `-SkipDiskCheck` overrides it.
-- The runner image's job-started hook fails each job before its first step when the host is below the minimum. A container's own `C:` is a 127 GB sandbox that says nothing about the host, so the compose files mount an empty named volume, `disk-probe`, at `C:\fleet-disk-probe`: named volumes live under Docker's data root, so its free space is the host drive's.
+- The runner image's job-started hook fails each job before its first step when the host is below the minimum, and, between `Disk.MinFreeGB` and `Disk.WarnFreeGB`, adds a `Low disk space` warning to the job. Both come from the compose environment (`FLEET_MIN_FREE_GB`, `FLEET_WARN_FREE_GB`). A container's own `C:` is a 127 GB sandbox that says nothing about the host, so the compose files mount an empty named volume, `disk-probe`, at `C:\fleet-disk-probe`: named volumes live under Docker's data root, so its free space is the host drive's.
 
 ## Host maintenance
 
@@ -224,7 +236,7 @@ Whatever the configuration says, the module:
 
 - never runs `docker ... prune`, and deletes only the images `Invoke-FleetMaintenance` removes, one at a time with `docker rmi`, when no runner is busy;
 - never starts, scales or stops a compose project or container whose name doesn't start with `Prefix`, or a hand-started container that doesn't match `HandStarted`;
-- stops runners only after GitHub reports them idle, unless `-Force`;
+- stops runners only after GitHub reports them idle, unless `-Force`, and a container that runs several only when all of them are idle;
 - refuses to start runners on a low disk, unless `-SkipDiskCheck`;
 - holds a registration token only for the `compose up` that needs it;
 - in `Test-FleetCompose`, only creates and removes projects named `ci-compose-*`, on a subnet that doesn't overlap the fleet's.
@@ -236,6 +248,7 @@ Whatever the configuration says, the module:
 The module doesn't build a runner image; it starts one. An image works with the compose files when it:
 
 - runs on Nano Server (or Server Core) under **process isolation**, at a Windows version the host can run;
+- optionally runs `RUNNER_COUNT` runners in one container, named `RUNNER_NAME`, `RUNNER_NAME-2` ..., which `Runner.PerContainer` above 1 needs (the module fails if too few register);
 - registers and runs the GitHub Actions runner from these variables: `RUNNER_URL` (the repository or organization URL), `RUNNER_TOKEN` (a registration token, only needed the first time), `RUNNER_NAME`, `RUNNER_LABELS` (comma-separated) and `RUNNER_GROUP` (optional, organizations only);
 - keeps its registration between restarts, since the services restart unless stopped;
 - talks to Docker through `\\.\pipe\docker_engine`, which the compose files mount from `Docker.Pipe`;

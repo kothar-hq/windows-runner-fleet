@@ -25,7 +25,7 @@ BeforeAll {
     $script:variables = @('RUNNER_FLEET_CONFIG', 'RUNNER_TOKEN', 'RUNNER_REPO', 'RUNNER_NAME_PREFIX', 'FLEET_SCOPE', 'FLEET_OWNER',
         'FLEET_REPOSITORY', 'FLEET_PREFIX', 'FLEET_PROJECT', 'RUNNER_IMAGE', 'FLEET_RUNNER_COUNT', 'RUNNER_LABELS', 'RUNNER_GROUP',
         'FLEET_NETWORK', 'FLEET_SUBNET', 'FLEET_GATEWAY', 'FLEET_CACHE', 'CACHE_IMAGE', 'CACHE_IP', 'CACHE_ROOT', 'DOCKER_PIPE',
-        'FLEET_MIN_FREE_GB') + (1..5 | ForEach-Object { "RUNNER_NAME_$_" })
+        'FLEET_MIN_FREE_GB', 'FLEET_WARN_FREE_GB', 'FLEET_PER_CONTAINER', 'RUNNER_COUNT') + (1..5 | ForEach-Object { "RUNNER_NAME_$_" })
     $script:saved = @{}
     foreach ($name in $script:variables) { $script:saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 
@@ -59,7 +59,7 @@ BeforeAll {
     function global:Invoke-FakeCompose {
         $seen = @{}
         foreach ($name in 'RUNNER_TOKEN', 'RUNNER_REPO', 'FLEET_PROJECT', 'FLEET_NETWORK', 'FLEET_SUBNET', 'RUNNER_IMAGE', 'RUNNER_LABELS',
-            'RUNNER_GROUP', 'DOCKER_PIPE', 'CACHE_IMAGE', 'FLEET_MIN_FREE_GB', 'RUNNER_NAME_1', 'RUNNER_NAME_3', 'RUNNER_NAME_PREFIX') {
+            'RUNNER_GROUP', 'DOCKER_PIPE', 'CACHE_IMAGE', 'FLEET_MIN_FREE_GB', 'FLEET_WARN_FREE_GB', 'RUNNER_COUNT', 'RUNNER_NAME_1', 'RUNNER_NAME_3', 'RUNNER_NAME_PREFIX') {
             $seen[$name] = [Environment]::GetEnvironmentVariable($name)
         }
         $global:ComposeCalls.Add([pscustomobject]@{ Arguments = @($args); Env = $seen })
@@ -182,6 +182,50 @@ Describe 'RunnerFleet' {
             }
         }
 
+        Context 'Disk.WarnFreeGB and Runner.PerContainer' {
+            It 'default to 40 GB and one runner per container' {
+                $config = Get-FleetConfig -Path $script:minimalConfig
+                $config.WarnFreeGB | Should -Be 40
+                $config.PerContainer | Should -Be 1
+            }
+
+            It 'keep the defaults in this repository''s fleet, which sets neither' {
+                $config = Get-FleetConfig -Path $script:repoConfig
+                $config.WarnFreeGB | Should -Be 40
+                $config.PerContainer | Should -Be 1
+            }
+
+            It 'come from the file, then the environment, then the override' {
+                $path = New-TestConfig 'warn-per' "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i'; PerContainer = 2 }; Disk = @{ WarnFreeGB = 60 } }"
+                $config = Get-FleetConfig -Path $path
+                $config.WarnFreeGB | Should -Be 60
+                $config.PerContainer | Should -Be 2
+                $env:FLEET_WARN_FREE_GB = '70'
+                $env:FLEET_PER_CONTAINER = '3'
+                $config = Get-FleetConfig -Path $path
+                $config.WarnFreeGB | Should -Be 70
+                $config.PerContainer | Should -Be 3
+                $config = Get-FleetConfig -Path $path -Override @{ 'Disk.WarnFreeGB' = '80'; 'Runner.PerContainer' = 4 }
+                $config.WarnFreeGB | Should -Be 80
+                $config.PerContainer | Should -Be 4
+            }
+
+            It 'accept 0 (warning off) and 16 runners' {
+                $path = New-TestConfig 'warn-off' "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i'; PerContainer = 16 }; Disk = @{ WarnFreeGB = 0 } }"
+                $config = Get-FleetConfig -Path $path
+                $config.WarnFreeGB | Should -Be 0
+                $config.PerContainer | Should -Be 16
+            }
+
+            It 'accept a warning level at or below the minimum, which leaves no warning band' -ForEach @(
+                @{ Warn = 10 }, @{ Warn = 20 }
+            ) {
+                $path = New-TestConfig 'warn-low' "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' }; Disk = @{ MinFreeGB = 20; WarnFreeGB = $Warn } }"
+                (Test-FleetConfig -Path $path).Valid | Should -BeTrue
+                (Get-FleetConfig -Path $path).WarnFreeGB | Should -Be $Warn
+            }
+        }
+
         Context 'precedence' {
             It 'lets environment variables override the file' {
                 $env:RUNNER_IMAGE = 'env/runner:1'
@@ -217,6 +261,12 @@ Describe 'RunnerFleet' {
                 @{ Name = 'a cache without an image'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' }; Cache = @{ Enabled = `$true } }"; Expect = 'Cache.Image is required' }
                 @{ Name = 'a bad pipe'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' }; Docker = @{ Pipe = 'C:\pipe' } }"; Expect = 'Docker.Pipe' }
                 @{ Name = 'a bad minimum'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' }; Disk = @{ MinFreeGB = 'lots' } }"; Expect = 'Disk.MinFreeGB' }
+                @{ Name = 'a bad warning level'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' }; Disk = @{ WarnFreeGB = 'lots' } }"; Expect = 'Disk.WarnFreeGB' }
+                @{ Name = 'a negative warning level'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i' }; Disk = @{ WarnFreeGB = -1 } }"; Expect = 'Disk.WarnFreeGB' }
+                @{ Name = 'no runners per container'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i'; PerContainer = 0 } }"; Expect = 'Runner.PerContainer is ''0''' }
+                @{ Name = 'too many runners per container'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i'; PerContainer = 17 } }"; Expect = 'Runner.PerContainer is ''17''' }
+                @{ Name = 'a runners per container that isn''t a number'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i'; PerContainer = 'many' } }"; Expect = 'Runner.PerContainer is ''many''' }
+                @{ Name = 'a name too long for the extra runners'; Body = "@{ GitHub = @{ Owner = 'o'; Repository = 'r' }; Runner = @{ Image = 'i'; PerContainer = 16; NameFormat = '$('x' * 62){N}' } }"; Expect = 'too long for Runner.PerContainer 16' }
                 @{ Name = 'a section that isn''t a table'; Body = "@{ GitHub = 'o/r'; Runner = @{ Image = 'i' } }"; Expect = 'GitHub must be a table' }
             ) {
                 $path = New-TestConfig 'invalid' $Body
@@ -359,6 +409,8 @@ Describe 'RunnerFleet' {
                 $up.Env.RUNNER_NAME_3 | Should -Be 'HOST-nano3'
                 $up.Env.CACHE_IMAGE | Should -Be 'windows-nano-artifact-cache:2025'
                 $up.Env.FLEET_MIN_FREE_GB | Should -Be '20'
+                $up.Env.FLEET_WARN_FREE_GB | Should -Be '40'
+                $up.Env.RUNNER_COUNT | Should -BeNullOrEmpty -Because 'one runner per container leaves the environment as it was'
                 Should -Invoke gh -ModuleName RunnerFleet -ParameterFilter { $args -contains 'repos/zippy1981/windows-nano-demos/actions/runners/registration-token' }
             }
 
@@ -437,6 +489,7 @@ Describe 'RunnerFleet' {
                 $up.Env.RUNNER_NAME_1 | Should -Be 'build-WIN1-1'
                 $up.Env.CACHE_IMAGE | Should -BeNullOrEmpty
                 $up.Env.FLEET_MIN_FREE_GB | Should -Be '50'
+                $up.Env.FLEET_WARN_FREE_GB | Should -Be '40'
                 Should -Invoke gh -ModuleName RunnerFleet -ParameterFilter { $args -contains 'orgs/acme-corp/actions/runners/registration-token' }
                 Should -Invoke New-Item -ModuleName RunnerFleet -Times 0
             }
@@ -445,6 +498,142 @@ Describe 'RunnerFleet' {
                 Mock Get-PSDrive { [pscustomobject]@{ Free = 40GB } } -ModuleName RunnerFleet
             { Start-RunnerFleet -ConfigPath $script:orgConfig -ComposeExe Invoke-FakeCompose } | Should -Throw '*below the minimum of 50 GB*'
             }
+        }
+    }
+
+    Describe 'the compose environment' {
+        BeforeAll {
+            $script:composeEnvironment = { param($Path, $Override) Get-FleetComposeEnvironment (Get-FleetConfig -Path $Path -Override $Override -ComputerName HOST) }
+        }
+
+        It 'passes the warning level, whatever the minimum is' {
+            $environment = & (Get-Module RunnerFleet) $script:composeEnvironment $script:repoConfig @{ 'Disk.WarnFreeGB' = '65'; 'Disk.MinFreeGB' = '30' }
+            $environment.FLEET_WARN_FREE_GB | Should -Be '65'
+            $environment.FLEET_MIN_FREE_GB | Should -Be '30'
+        }
+
+        It 'passes 0 through, so the image''s warning is off' {
+            (& (Get-Module RunnerFleet) $script:composeEnvironment $script:repoConfig @{ 'Disk.WarnFreeGB' = '0' }).FLEET_WARN_FREE_GB | Should -Be '0'
+        }
+
+        It 'passes RUNNER_COUNT only above one runner per container' -ForEach @(
+            @{ PerContainer = 1; Expected = $null }, @{ PerContainer = 2; Expected = '2' }, @{ PerContainer = 16; Expected = '16' }
+        ) {
+            (& (Get-Module RunnerFleet) $script:composeEnvironment $script:repoConfig @{ 'Runner.PerContainer' = $PerContainer }).RUNNER_COUNT | Should -Be $Expected
+        }
+
+        It 'changes nothing else for the default of one runner per container' {
+            $environment = & (Get-Module RunnerFleet) $script:composeEnvironment $script:repoConfig @{}
+            # The variables every release before PerContainer and WarnFreeGB set, with this fixture's values
+            $before = @{
+                FLEET_PROJECT = 'windows-nano-ci'; FLEET_NETWORK = 'windows-nano-ci'; FLEET_SUBNET = '172.31.250.0/24'; FLEET_GATEWAY = '172.31.250.1'
+                CACHE_IP = '172.31.250.10'; CACHE_IMAGE = 'windows-nano-artifact-cache:2025'; CACHE_ROOT = 'C:\ProgramData\windows-nano-demos\artifact-cache'
+                RUNNER_IMAGE = 'windows-nano-gh-runner:2022'; RUNNER_REPO = 'zippy1981/windows-nano-demos'; RUNNER_LABELS = 'nanoserver,docker'
+                RUNNER_GROUP = ''; DOCKER_PIPE = '\\.\pipe\docker_engine'; FLEET_MIN_FREE_GB = '20'
+                RUNNER_NAME_1 = 'HOST-nano'; RUNNER_NAME_2 = 'HOST-nano2'; RUNNER_NAME_3 = 'HOST-nano3'; RUNNER_NAME_4 = 'HOST-nano4'; RUNNER_NAME_5 = 'HOST-nano5'
+            }
+            foreach ($name in $before.Keys) { $environment[$name] | Should -Be $before[$name] -Because $name }
+            # Exactly one new value (the warning level, which the image's hook has always defaulted to 40), and no RUNNER_COUNT
+            @($environment.Keys | Where-Object { $_ -notin $before.Keys } | Sort-Object) | Should -Be @('FLEET_WARN_FREE_GB', 'RUNNER_COUNT')
+            $environment.FLEET_WARN_FREE_GB | Should -Be '40'
+            $environment.RUNNER_COUNT | Should -BeNullOrEmpty
+        }
+
+        It 'leaves a variable unset, not empty, when Push-FleetEnvironment is given $null, and puts it back' {
+            [Environment]::SetEnvironmentVariable('RUNNER_COUNT', '7')
+            $saved = & (Get-Module RunnerFleet) { Push-FleetEnvironment -Environment @{ RUNNER_COUNT = $null } }
+            [Environment]::GetEnvironmentVariable('RUNNER_COUNT') | Should -BeNullOrEmpty
+            cmd.exe /c 'set RUNNER_COUNT 1>nul 2>nul'
+            $LASTEXITCODE | Should -Be 1 -Because 'a child process must not see an empty RUNNER_COUNT'
+            & (Get-Module RunnerFleet) { param($s) Pop-FleetEnvironment -Saved $s } $saved
+            [Environment]::GetEnvironmentVariable('RUNNER_COUNT') | Should -Be '7'
+        }
+    }
+
+    Describe 'Start-RunnerFleet with several runners per container' {
+        BeforeEach {
+            $global:ComposeCalls.Clear()
+            $global:Now = [datetime]'2026-12-11T12:00:00'
+            $global:Online = @()
+            Mock Get-Date { $global:Now } -ModuleName RunnerFleet
+            Mock Start-Sleep { $global:Now = $global:Now.AddSeconds($Seconds) } -ModuleName RunnerFleet
+            Mock Get-PSDrive { [pscustomobject]@{ Free = 80GB } } -ModuleName RunnerFleet
+            Mock New-Item {} -ModuleName RunnerFleet
+            Mock docker { $global:LASTEXITCODE = 0; if ($args[0] -eq 'info') { 'C:\ProgramData\docker' } } -ModuleName RunnerFleet
+            # The registration token, or the runners GitHub lists as online
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                if ($args -contains 'repos/zippy1981/windows-nano-demos/actions/runners/registration-token') { 'registration-token' }
+                elseif ($args -contains 'repos/zippy1981/windows-nano-demos/actions/runners') { $global:Online }
+                else { throw "unexpected gh call: $args" }
+            } -ModuleName RunnerFleet
+        }
+
+        It 'gives every container RUNNER_COUNT and waits for PerContainer x containers runners to register' {
+            $global:Online = 'HOST-nano', 'HOST-nano-2', 'HOST-nano-3', 'HOST-nano2', 'HOST-nano2-2', 'HOST-nano2-3', 'unrelated'
+            Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 2 -NamePrefix HOST -PerContainer 3
+            (Get-ComposeUp).Env.RUNNER_COUNT | Should -Be '3'
+            [Environment]::GetEnvironmentVariable('RUNNER_COUNT') | Should -BeNullOrEmpty -Because 'compose variables are removed afterwards'
+            Should -Invoke gh -ModuleName RunnerFleet -ParameterFilter { $args -contains 'repos/zippy1981/windows-nano-demos/actions/runners' }
+        }
+
+        It 'takes PerContainer from the configuration file' {
+            $path = New-TestConfig 'per-container-file' ((Get-Content $script:repoConfig -Raw) -replace "Count         = 5", "Count         = 5`n        PerContainer  = 2")
+            $global:Online = 'HOST-nano', 'HOST-nano-2', 'HOST-nano2', 'HOST-nano2-2'
+            Start-RunnerFleet -ConfigPath $path -ComposeExe Invoke-FakeCompose -Count 2 -NamePrefix HOST
+            (Get-ComposeUp).Env.RUNNER_COUNT | Should -Be '2'
+        }
+
+        It 'waits for runners that register late' {
+            $global:Online = 'HOST-nano', 'HOST-nano2'
+            $global:Polls = 0
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                if ($args -contains 'repos/zippy1981/windows-nano-demos/actions/runners/registration-token') { return 'registration-token' }
+                $global:Polls++
+                if ($global:Polls -ge 3) { 'HOST-nano', 'HOST-nano-2', 'HOST-nano2', 'HOST-nano2-2' } else { 'HOST-nano', 'HOST-nano2' }
+            } -ModuleName RunnerFleet
+            Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 2 -NamePrefix HOST -PerContainer 2
+            $global:Polls | Should -Be 3
+        }
+
+        It 'fails naming the image when an old image registers one runner per container' {
+            $global:Online = 'HOST-nano', 'HOST-nano2'
+            { Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 2 -NamePrefix HOST -PerContainer 2 -RegistrationTimeoutSeconds 30 } |
+                Should -Throw '*image windows-nano-gh-runner:2022 registered only 2 of the 4 runners*not online: HOST-nano-2, HOST-nano2-2*too old for RUNNER_COUNT*'
+            Should -Invoke Start-Sleep -ModuleName RunnerFleet
+        }
+
+        It 'does not count runners that are registered but offline, or another container''s' {
+            # GitHub lists only the online ones to the module (the query filters them); a leftover -2 from a bigger earlier count is not online
+            $global:Online = 'HOST-nano', 'HOST-nano2', 'HOST-nano3-2'
+            { Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 2 -NamePrefix HOST -PerContainer 2 -RegistrationTimeoutSeconds 0 } | Should -Throw '*registered only 2 of the 4*'
+        }
+
+        It 'checks once with a timeout of 0' {
+            $global:Online = 'HOST-nano'
+            { Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 1 -NamePrefix HOST -PerContainer 2 -RegistrationTimeoutSeconds 0 } | Should -Throw '*registered only 1 of the 2*'
+            Should -Invoke Start-Sleep -ModuleName RunnerFleet -Times 0
+        }
+
+        It 'throws when GitHub can''t be asked, rather than assume the runners registered' {
+            Mock gh {
+                if ($args -contains 'repos/zippy1981/windows-nano-demos/actions/runners/registration-token') { $global:LASTEXITCODE = 0; return 'registration-token' }
+                $global:LASTEXITCODE = 1
+            } -ModuleName RunnerFleet
+            { Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 1 -NamePrefix HOST -PerContainer 2 } | Should -Throw '*listing the runners*failed*'
+        }
+
+        It 'does not ask GitHub about registrations with one runner per container' {
+            Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -Count 2 -NamePrefix HOST
+            Should -Invoke gh -ModuleName RunnerFleet -Times 1
+            Should -Invoke gh -ModuleName RunnerFleet -Times 0 -ParameterFilter { $args -contains 'repos/zippy1981/windows-nano-demos/actions/runners' }
+        }
+
+        It 'does nothing with -WhatIf' {
+            Start-RunnerFleet -ConfigPath $script:repoConfig -ComposeExe Invoke-FakeCompose -PerContainer 3 -WhatIf
+            $global:ComposeCalls | Should -BeNullOrEmpty
+            Should -Invoke gh -ModuleName RunnerFleet -Times 0
         }
     }
 
@@ -463,6 +652,39 @@ Describe 'RunnerFleet' {
             $up.Env.RUNNER_NAME_PREFIX | Should -Be "$env:COMPUTERNAME-base"
             $up.Env.RUNNER_REPO | Should -Be 'zippy1981/windows-nano-baseimages'
             $up.Arguments[-2..-1] | Should -Be @('runner1', 'runner2')
+        }
+
+        It 'passes the warning level, and RUNNER_COUNT only above one runner per container' {
+            Start-RepoRunner -ConfigPath $script:repoConfig -Repo a/b -ComposeExe Invoke-FakeCompose -Count 1
+            $up = Get-ComposeUp
+            $up.Env.FLEET_WARN_FREE_GB | Should -Be '40'
+            $up.Env.RUNNER_COUNT | Should -BeNullOrEmpty
+        }
+
+        It 'runs several runners per container and waits for them to register' {
+            $global:Now = [datetime]'2026-12-11T12:00:00'
+            Mock Get-Date { $global:Now } -ModuleName RunnerFleet
+            Mock Start-Sleep { $global:Now = $global:Now.AddSeconds($Seconds) } -ModuleName RunnerFleet
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                if ($args -contains 'repos/a/b/actions/runners/registration-token') { return 'registration-token' }
+                if ($args -contains 'repos/a/b/actions/runners') { "$env:COMPUTERNAME-b1", "$env:COMPUTERNAME-b1-2", "$env:COMPUTERNAME-b1-3" }
+            } -ModuleName RunnerFleet
+            Start-RepoRunner -ConfigPath $script:repoConfig -Repo a/b -NamePrefix "$env:COMPUTERNAME-b" -ComposeExe Invoke-FakeCompose -Count 1 -PerContainer 3
+            (Get-ComposeUp).Env.RUNNER_COUNT | Should -Be '3'
+        }
+
+        It 'fails naming the image when an old image registers one runner per container' {
+            $global:Now = [datetime]'2026-12-11T12:00:00'
+            Mock Get-Date { $global:Now } -ModuleName RunnerFleet
+            Mock Start-Sleep { $global:Now = $global:Now.AddSeconds($Seconds) } -ModuleName RunnerFleet
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                if ($args -contains 'repos/a/b/actions/runners/registration-token') { return 'registration-token' }
+                "$env:COMPUTERNAME-b1", "$env:COMPUTERNAME-b2"
+            } -ModuleName RunnerFleet
+            { Start-RepoRunner -ConfigPath $script:repoConfig -Repo a/b -NamePrefix "$env:COMPUTERNAME-b" -ComposeExe Invoke-FakeCompose -Count 2 -PerContainer 2 -RegistrationTimeoutSeconds 20 } |
+                Should -Throw '*image windows-nano-gh-runner:2022 registered only 2 of the 4 runners*'
         }
 
         It 'adds the prefix to a project name that lacks it' {
@@ -568,9 +790,114 @@ Describe 'RunnerFleet' {
             Should -Invoke gh -ModuleName RunnerFleet -ParameterFilter { $args -contains 'orgs/acme-corp/actions/runners' }
         }
 
+        Context 'a container with several runners (RUNNER_COUNT)' {
+            BeforeEach {
+                # One compose runner container, named windows-nano-ci-runner1-1, registered as HOST-nano, HOST-nano-2 and HOST-nano-3
+                Mock docker {
+                    $global:LASTEXITCODE = 0
+                    switch ($args[0]) {
+                        'ps' { 'windows-nano-ci-runner1-1|windows-nano-gh-runner:2025|windows-nano-ci' }
+                        'inspect' { 'RUNNER_NAME=HOST-nano', 'RUNNER_COUNT=3', 'RUNNER_URL=https://github.com/o/r' }
+                        'stop' { $global:Stopped.Add($args[-1]) }
+                    }
+                } -ModuleName RunnerFleet
+                $global:BusyRunners = @()
+                Mock gh {
+                    $global:LASTEXITCODE = 0
+                    foreach ($name in 'HOST-nano', 'HOST-nano-2', 'HOST-nano-3', 'HOST-nano-4') { '{{"name":"{0}","busy":{1}}}' -f $name, ($global:BusyRunners -contains $name).ToString().ToLower() }
+                } -ModuleName RunnerFleet
+            }
+
+            It 'stops the container when none of its runners is busy' {
+                (Stop-ActionRunner -ConfigPath $script:repoConfig -Container windows-nano-ci-runner1-1).Result | Should -Be 'Stopped'
+                $global:Stopped | Should -Be @('windows-nano-ci-runner1-1')
+            }
+
+            It 'never stops it mid-job while <Busy> is busy' -ForEach @(
+                @{ Busy = 'HOST-nano' }, @{ Busy = 'HOST-nano-2' }, @{ Busy = 'HOST-nano-3' }
+            ) {
+                $global:BusyRunners = @($Busy)
+                { Stop-ActionRunner -ConfigPath $script:repoConfig -Container windows-nano-ci-runner1-1 -DrainMinutes 0 } | Should -Throw '*still busy*'
+                $global:Stopped | Should -BeNullOrEmpty
+            }
+
+            It 'waits for the last runner to finish, then stops it' {
+                $global:BusyRunners = @('HOST-nano-3')
+                $global:Polls = 0
+                Mock Start-Sleep { $global:Polls++; $global:BusyRunners = @() } -ModuleName RunnerFleet
+                Stop-ActionRunner -ConfigPath $script:repoConfig -Container windows-nano-ci-runner1-1 | Out-Null
+                $global:Polls | Should -Be 1
+                $global:Stopped | Should -Be @('windows-nano-ci-runner1-1')
+            }
+
+            It 'ignores a runner beyond RUNNER_COUNT, such as one left registered by an earlier, larger count' {
+                $global:BusyRunners = @('HOST-nano-4')
+                Stop-ActionRunner -ConfigPath $script:repoConfig -Container windows-nano-ci-runner1-1 | Out-Null
+                $global:Stopped | Should -Be @('windows-nano-ci-runner1-1')
+            }
+
+            It 'stops a busy container with -Force after the drain time' {
+                $global:BusyRunners = @('HOST-nano-2')
+                (Stop-ActionRunner -ConfigPath $script:repoConfig -Container windows-nano-ci-runner1-1 -DrainMinutes 0 -Force).Result | Should -Be 'Stopped (forced while busy)'
+            }
+
+            It 'treats an unreadable RUNNER_COUNT as one runner' {
+                Mock docker {
+                    $global:LASTEXITCODE = 0
+                    switch ($args[0]) {
+                        'ps' { 'windows-nano-ci-runner1-1|windows-nano-gh-runner:2025|windows-nano-ci' }
+                        'inspect' { 'RUNNER_NAME=HOST-nano', 'RUNNER_COUNT=lots', 'RUNNER_URL=https://github.com/o/r' }
+                        'stop' { $global:Stopped.Add($args[-1]) }
+                    }
+                } -ModuleName RunnerFleet
+                $global:BusyRunners = @('HOST-nano-2')
+                Stop-ActionRunner -ConfigPath $script:repoConfig -Container windows-nano-ci-runner1-1 | Out-Null
+                $global:Stopped | Should -Be @('windows-nano-ci-runner1-1')
+            }
+
+            It 'reports the container busy to host maintenance while any runner is busy' {
+                $global:BusyRunners = @('HOST-nano-3')
+                $busy = & (Get-Module RunnerFleet) { param($Path) Get-BusyFleetRunner -Config (Get-FleetConfig -Path $Path) } $script:repoConfig
+                @($busy).Container | Should -Be @('windows-nano-ci-runner1-1')
+                $global:BusyRunners = @()
+                & (Get-Module RunnerFleet) { param($Path) Get-BusyFleetRunner -Config (Get-FleetConfig -Path $Path) } $script:repoConfig | Should -BeNullOrEmpty
+            }
+        }
+
         It 'says so when nothing is running' {
             Mock docker { $global:LASTEXITCODE = 0 } -ModuleName RunnerFleet
             Stop-ActionRunner -ConfigPath $script:repoConfig | Should -BeNullOrEmpty
+        }
+    }
+
+    Describe 'Set-RunnerCount with several runners per container' {
+        It 'drains a container with several runners before scaling it down, through the real Stop-ActionRunner' {
+            $global:Stopped = [Collections.Generic.List[string]]::new()
+            $global:BusyRunners = @('HOST-nano2-2')
+            Mock Start-Sleep {} -ModuleName RunnerFleet
+            Mock docker {
+                $global:LASTEXITCODE = 0
+                switch ($args[0]) {
+                    'ps' {
+                        if ($args -contains '-a') { 'windows-nano-ci|runner1|windows-nano-ci-runner1-1|running'; 'windows-nano-ci|runner2|windows-nano-ci-runner2-1|running' }
+                        else { 'windows-nano-ci-runner1-1|windows-nano-gh-runner:2025|windows-nano-ci'; 'windows-nano-ci-runner2-1|windows-nano-gh-runner:2025|windows-nano-ci' }
+                    }
+                    'inspect' {
+                        $name = $args[-1] -eq 'windows-nano-ci-runner1-1' ? 'HOST-nano' : 'HOST-nano2'
+                        "RUNNER_NAME=$name", 'RUNNER_COUNT=2', 'RUNNER_URL=https://github.com/o/r'
+                    }
+                    'stop' { $global:Stopped.Add($args[-1]) }
+                }
+            } -ModuleName RunnerFleet
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                foreach ($name in 'HOST-nano', 'HOST-nano-2', 'HOST-nano2', 'HOST-nano2-2') { '{{"name":"{0}","busy":{1}}}' -f $name, ($global:BusyRunners -contains $name).ToString().ToLower() }
+            } -ModuleName RunnerFleet
+            { Set-RunnerCount -ConfigPath $script:repoConfig -Count 1 -DrainMinutes 0 } | Should -Throw '*still busy*HOST-nano2*'
+            $global:Stopped | Should -BeNullOrEmpty
+            $global:BusyRunners = @()
+            Set-RunnerCount -ConfigPath $script:repoConfig -Count 1 | Out-Null
+            $global:Stopped | Should -Be @('windows-nano-ci-runner2-1')
         }
     }
 
