@@ -145,6 +145,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On some windows-2025 runners the docker service isn't running yet when the job starts, and docker version
+      # fails with "cannot find //./pipe/docker_engine". On 2026-12-11, run 48878384232's attempts 2 and 3 failed this
+      # way on the same runner image that passed attempt 1. Start the service if it's stopped, and wait up to two
+      # minutes for the engine to answer before giving up.
+      - name: Wait for the docker engine
+        shell: pwsh
+        run: |
+          $service = Get-Service docker -ErrorAction SilentlyContinue
+          if (-not $service) { throw 'no docker service on this runner' }
+          if ($service.Status -ne 'Running') {
+              "docker service is $($service.Status); starting it"
+              Start-Service docker
+          }
+          $started = Get-Date
+          do {
+              docker version --format '{{.Server.Version}}' 2>$null | Out-Null
+              if (-not $LASTEXITCODE) { "docker engine answered after $([int]((Get-Date) - $started).TotalSeconds) s"; exit 0 }
+              Start-Sleep -Seconds 5
+          } while ((Get-Date) - $started -lt [TimeSpan]::FromMinutes(2))
+          throw "the docker engine didn't answer within two minutes (service: $((Get-Service docker).Status))"
       - name: Docker and the pinned compose
         shell: pwsh
         run: |
