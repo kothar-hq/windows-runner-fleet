@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - 'docs/adr/**'
-      - 'scripts/validate-adrs.py'
+      - 'scripts/Test-Adr.ps1'
+      - 'tests/Adr.Tests.ps1'
       - '.github/workflows/adr-governance.yml'
   pull_request:
     paths:
       - 'docs/adr/**'
-      - 'scripts/validate-adrs.py'
+      - 'scripts/Test-Adr.ps1'
+      - 'tests/Adr.Tests.ps1'
       - '.github/workflows/adr-governance.yml'
 
 permissions:
@@ -25,8 +27,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.x'
       - name: Validate ADRs
-        run: python3 scripts/validate-adrs.py
+        shell: pwsh
+        run: ./scripts/Test-Adr.ps1
+

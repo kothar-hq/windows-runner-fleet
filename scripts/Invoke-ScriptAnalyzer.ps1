@@ -3,7 +3,7 @@
 Runs PSScriptAnalyzer with the repo's settings over every PowerShell file tracked by git.
 .DESCRIPTION
 Uses PSScriptAnalyzerSettings.psd1, including the custom rules that require [CmdletBinding()] and comment-based help
-on every script. Only files tracked by git are analyzed, so .venv and worktrees are skipped. Prints one line per
+on every script. Only files tracked by git are analyzed, so build output and worktrees are skipped. Prints one line per
 finding (a GitHub annotation when run in Actions) and fails if there are any.
 .PARAMETER Path
 The repository root. Defaults to the parent of this script's folder.
@@ -24,7 +24,7 @@ try {
     $files = @(git ls-files -- '*.ps1' '*.psm1' '*.psd1' 2>$null)
     if ($LASTEXITCODE) {
         # Not a usable git checkout (for example a worktree mounted into a container): walk the folder instead,
-        # skipping dot-folders such as .git, .venv and .claude
+        # skipping dot-folders such as .git and .claude
         $files = @(Get-ChildItem -Recurse -File -Include '*.ps1', '*.psm1', '*.psd1' |
                 ForEach-Object { [IO.Path]::GetRelativePath($PWD, $_.FullName) } |
                 Where-Object { $_ -notmatch '(^|[\\/])\.' })

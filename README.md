@@ -259,12 +259,14 @@ The artifact cache image, when `Cache.Enabled` is `$true`, answers `http://local
 
 ## Development
 
-CI runs on GitHub-hosted runners only (`.github/workflows/ci.yml`): actionlint, PSScriptAnalyzer with the rules in `tools/psscriptanalyzer/`, pytest for the compose files' safety rules, Pester on Windows, `compose config` for every file combination, and `Test-FleetCompose` end to end on `windows-2025` (weekly, by hand, and on pull requests that change `compose/`). Locally:
+CI runs on GitHub-hosted runners only (`.github/workflows/ci.yml`): actionlint, PSScriptAnalyzer with the rules in `tools/psscriptanalyzer/`, Pester on Windows (including the compose files' safety rules and the ADR validator's tests), `compose config` for every file combination, and `Test-FleetCompose` end to end on `windows-2025` (weekly, by hand, and on pull requests that change `compose/`). Locally:
 
 ```sh
 make lint   # markdownlint, ADR validation, PSScriptAnalyzer
-make test   # pytest (uv) and Pester
+make test   # Pester
 ```
+
+The repository uses PowerShell only ([PLT-0003](docs/adr/platform/PLT-0003-the-repository-uses-powershell-only.md)). The compose tests read YAML with the `powershell-yaml` module, which `make test` needs once: `Install-PSResource powershell-yaml -Version 0.4.12 -TrustRepository`. The ADR validator is `scripts/Test-Adr.ps1`.
 
 A release is a merged pull request that changes `ModuleVersion` in `RunnerFleet.psd1`, with a matching section in [CHANGELOG.md](CHANGELOG.md) ([OP-0003](docs/adr/operational/OP-0003-releases-and-distribution.md)). Comments in the compose files that cite "ADR 00NN" refer to windows-nano-demos' [ADRs](https://github.com/zippy1981/windows-nano-demos/tree/main/docs/adr); this repository's are in [docs/adr](docs/adr/README.md).
 
@@ -278,3 +280,5 @@ A release is a merged pull request that changes `ModuleVersion` in `RunnerFleet.
 | `compose/compose.runners.yaml` | Another repository's runners on the fleet's network |
 | `compose/compose.ci.yaml` | `Test-FleetCompose`'s overrides: throwaway volumes, and a connectivity check instead of registering |
 | `tests/RunnerFleet.Tests.ps1` | Pester tests, run against windows-nano-demos' configuration and against an organization's |
+| `tests/ComposeFiles.Tests.ps1`, `tests/ComposeFiles.Helpers.ps1` | Pester tests of the compose files' safety rules and the module's source (need `powershell-yaml`), and their helpers |
+| `scripts/Test-Adr.ps1`, `tests/Adr.Tests.ps1` | The ADR validator and its Pester tests |
