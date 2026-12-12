@@ -20,6 +20,8 @@ concurrency:
 
 env:
   PESTER_VERSION: 5.7.1
+  # The same pin as ci.yml: tests/ComposeFiles.Tests.ps1 reads the compose files' YAML with it (PLT-0004)
+  POWERSHELL_YAML_VERSION: 0.4.12
 
 jobs:
   check:
@@ -73,6 +75,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Without it the compose tests fail to load and no release is made (the v0.4.0 run of 2026-12-12)
+      - name: Install powershell-yaml
+        shell: pwsh
+        run: Install-PSResource powershell-yaml -Version $env:POWERSHELL_YAML_VERSION -Repository PSGallery -TrustRepository
       - name: Pester
         shell: pwsh
         run: |
