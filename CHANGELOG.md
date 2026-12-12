@@ -2,7 +2,7 @@
 
 All notable changes to RunnerFleet. Versions follow [Semantic Versioning](https://semver.org/): until 1.0 a minor version may break the configuration schema, and `SchemaVersion` names the schema a release reads.
 
-## Unreleased
+## 0.4.0
 
 - `Runner.PerContainer` (1 to 16, default 1, environment variable `FLEET_PER_CONTAINER`, `-PerContainer` on `Start-RunnerFleet` and `Start-RepoRunner`) runs several runners in each container by passing `RUNNER_COUNT` to the runner image. They register as `<name>`, `<name>-2` ... `<name>-<n>`. At 1 nothing is passed and the containers' environment is unchanged. See [PLT-0003](docs/adr/platform/PLT-0003-several-runners-per-container-are-drained-as-one-unit-and-verified-after-start.md).
   - `Stop-ActionRunner`, `Set-RunnerCount` and `Invoke-FleetMaintenance` treat a container as busy while any of its runners is, reading `RUNNER_COUNT` from the container, so a container is never stopped mid-job.

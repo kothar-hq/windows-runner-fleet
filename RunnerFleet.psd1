@@ -3,7 +3,7 @@
 # ModuleVersion (docs/adr/operational/OP-0003-releases-and-distribution.md).
 @{
     RootModule           = 'RunnerFleet.psm1'
-    ModuleVersion        = '0.3.0'
+    ModuleVersion        = '0.4.0'
     GUID                 = '6a0c7a52-58e4-4d0b-9d2f-3c1d3b1f7e21'
     Author               = 'Justin Dearing'
     CompanyName          = 'kothar-hq'
