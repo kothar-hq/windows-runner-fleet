@@ -1,5 +1,7 @@
 # RunnerFleet
 
+[![ci](https://github.com/kothar-hq/windows-runner-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/kothar-hq/windows-runner-fleet/actions/workflows/ci.yml) [![codecov](https://codecov.io/gh/kothar-hq/windows-runner-fleet/graph/badge.svg)](https://codecov.io/gh/kothar-hq/windows-runner-fleet)
+
 A PowerShell module that runs private, self-hosted GitHub Actions runners in Windows containers on one Windows host, under Docker Compose, so your own repositories can build Windows container images. It starts, scales, drains and tests the runners. It keeps them off a full disk, and it never touches containers that aren't its own.
 
 Each runner is a Nano Server container that drives the host's Docker engine through its named pipe. Jobs build and run containers on the host, and reuse its cached base layers. Optionally, the fleet also runs an artifact cache on a fixed address that builds can download through.
@@ -263,10 +265,12 @@ CI runs on GitHub-hosted runners only (`.github/workflows/ci.yml`): actionlint, 
 
 ```sh
 make lint   # markdownlint, ADR validation, PSScriptAnalyzer
-make test   # Pester
+make test   # Pester, with code coverage (scripts/Invoke-Tests.ps1)
 ```
 
 The repository uses PowerShell only ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)). The compose tests read YAML with the `powershell-yaml` module, which `make test` needs once: `Install-PSResource powershell-yaml -Version 0.4.12 -TrustRepository`. The ADR validator is `scripts/Test-Adr.ps1`.
+
+`make test` writes `coverage.xml` (Cobertura) and `test-results.xml` (JUnit), and fails when a test fails or coverage of `RunnerFleet.psm1` and `scripts/` drops below 80%. CI uploads both to [Codecov](https://codecov.io/gh/kothar-hq/windows-runner-fleet), whose checks are informational. Raise the floor in `scripts/Invoke-Tests.ps1` as coverage grows; never lower it to get a change through.
 
 A release is a merged pull request that changes `ModuleVersion` in `RunnerFleet.psd1`, with a matching section in [CHANGELOG.md](CHANGELOG.md) ([OP-0003](docs/adr/operational/OP-0003-releases-and-distribution.md)). Comments in the compose files that cite "ADR 00NN" refer to windows-nano-demos' [ADRs](https://github.com/zippy1981/windows-nano-demos/tree/main/docs/adr); this repository's are in [docs/adr](docs/adr/README.md).
 
