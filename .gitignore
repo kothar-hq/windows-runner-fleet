@@ -1,1 +1,4 @@
 dist/
+# scripts/Invoke-Tests.ps1
+coverage.xml
+test-results.xml

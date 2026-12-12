@@ -62,16 +62,35 @@ jobs:
       - name: Install powershell-yaml
         shell: pwsh
         run: Install-PSResource powershell-yaml -Version $env:POWERSHELL_YAML_VERSION -Repository PSGallery -TrustRepository
-      # Includes the compose files' safety rules (tests/ComposeFiles.Tests.ps1) and the ADR validator's tests
-      - name: Pester
+      # Includes the compose files' safety rules (tests/ComposeFiles.Tests.ps1) and the ADR validator's tests. The
+      # script fails below its coverage floor; that floor, not Codecov, is the gate.
+      - name: Pester, with code coverage
         shell: pwsh
         run: |
           Import-Module Pester -RequiredVersion $env:PESTER_VERSION
-          $configuration = New-PesterConfiguration
-          $configuration.Run.Path = './tests'
-          $configuration.Run.Exit = $true
-          $configuration.Output.Verbosity = 'Detailed'
-          Invoke-Pester -Configuration $configuration
+          ./scripts/Invoke-Tests.ps1 -Verbosity Detailed
+      # Coverage and test results go to Codecov. An upload failure fails the job only on main, so a Codecov outage
+      # never blocks a pull request. Fork pull requests get no secrets and upload tokenless, which Codecov allows for
+      # public repositories.
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          disable_search: true
+          flags: pester
+          fail_ci_if_error: ${{ github.ref == 'refs/heads/main' }}
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: test-results.xml
+          disable_search: true
+          flags: pester
+          fail_ci_if_error: ${{ github.ref == 'refs/heads/main' }}
 
   # The release zip builds from the manifest's FileList and imports on its own, as release.yml will build it.
   pack:

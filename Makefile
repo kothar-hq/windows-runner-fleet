@@ -17,4 +17,4 @@ adr-validate:
 test: pester
 
 pester:
-	pwsh -NoProfile -Command "Invoke-Pester -Path ./tests -CI"
+	pwsh -NoProfile -File scripts/Invoke-Tests.ps1

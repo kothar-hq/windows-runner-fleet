@@ -1,0 +1,27 @@
+# Codecov settings. The gate that blocks merges is the coverage floor in scripts/Invoke-Tests.ps1; these checks report
+# on top of it and stay informational until the owner decides whether codecov/patch becomes required.
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 0.5%
+        informational: true
+    patch:
+      default:
+        target: 80%
+        informational: true
+
+comment:
+  layout: "condensed_header, diff, files"
+  require_changes: true
+
+ignore:
+  - "tests/**"
+
+flags:
+  pester:
+    paths:
+      - RunnerFleet.psm1
+      - scripts/
+    carryforward: true
