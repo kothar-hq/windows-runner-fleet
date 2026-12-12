@@ -974,6 +974,8 @@ Describe 'RunnerFleet' {
                     (New-ImageLine 'web' 'nginx' 'latest' $t0.AddDays(-40))
                     'sha256:nodate|acme/app|ci-nodate|not a date'
                 )
+                # Dangling images that only docker image ls --filter dangling=true shows (issue #17)
+                HiddenDangling  = @()
                 Ids             = @{ 'windows-nano-gh-runner:2022' = 'sha256:runner'; 'windows-nano-artifact-cache:2025' = 'sha256:cache' }
                 ContainerIds    = @('c1')
                 ContainerImages = @('sha256:ccc', 'sha256:used', 'sha256:runner')
@@ -1006,7 +1008,10 @@ Describe 'RunnerFleet' {
                 $global:Fake.Calls.Add(($args -join ' '))
                 switch ($args[0]) {
                     'image' {
-                        if ($args[1] -eq 'ls') { $global:Fake.Images }
+                        if ($args[1] -eq 'ls' -and $args -contains 'dangling=true') {
+                            @($global:Fake.Images | Where-Object { $_ -match '^[^|]+\|<none>\|<none>\|' }) + @($global:Fake.HiddenDangling)
+                        }
+                        elseif ($args[1] -eq 'ls') { $global:Fake.Images }
                         elseif ($global:Fake.Ids.ContainsKey($args[-1])) { $global:Fake.Ids[$args[-1]] }
                         else { $global:LASTEXITCODE = 1 }
                     }
@@ -1095,6 +1100,20 @@ Describe 'RunnerFleet' {
                 $result.RemovedCount | Should -Be 1
                 $result.RefusedCount | Should -Be 1
                 ($result.Kept | Where-Object Id -EQ 'sha256:bbb').Reason | Should -Match 'docker rmi refused: Error response.*conflict'
+            }
+
+            It 'removes dangling images that only the dangling filter shows (issue #17)' {
+                $t0 = [DateTimeOffset]::new(2026, 12, 11, 12, 0, 0, [timespan]::Zero)
+                $global:Fake.HiddenDangling = @(
+                    (New-ImageLine 'hid1' '<none>' '<none>' $t0.AddDays(-1))
+                    (New-ImageLine 'hid2' '<none>' '<none>' $t0.AddDays(-2))
+                    (New-ImageLine 'aaa' '<none>' '<none>' $t0.AddDays(-30))
+                )
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig
+                $result.Status | Should -Be 'Completed'
+                @($global:Fake.Rmi | Sort-Object) | Should -Be @('sha256:aaa', 'sha256:bbb', 'sha256:hid1', 'sha256:hid2')
+                $global:Fake.Rmi | Where-Object { $_ -eq 'sha256:aaa' } | Should -HaveCount 1 -Because 'an image both listings show is removed once'
+                $global:Fake.Calls | Where-Object { $_ -match '^image ls .*--filter dangling=true' } | Should -Not -BeNullOrEmpty
             }
 
             It 'keeps a dangling image a container was created from, without asking docker' {

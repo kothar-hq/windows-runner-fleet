@@ -12,6 +12,7 @@ All notable changes to RunnerFleet. Versions follow [Semantic Versioning](https:
 - `Disk.WarnFreeGB` (default 40, 0 turns it off, environment variable `FLEET_WARN_FREE_GB`) is passed to every runner container as `FLEET_WARN_FREE_GB`, so the image's job-started hook warns between it and `Disk.MinFreeGB`. A value at or below the minimum is valid and leaves no warning band. `Get-FleetConfig` reports `WarnFreeGB` and `PerContainer`.
 - `Push-FleetEnvironment` now removes a variable it is given `$null` for, instead of setting it to empty, so compose sees it as unset.
 - `scripts/Test-ComposeConfig.ps1` also checks the rendered `FLEET_WARN_FREE_GB` and `RUNNER_COUNT`.
+- `Invoke-FleetMaintenance` now finds every dangling image (#17). It used to take the dangling images from a plain `docker image ls`, which on Windows shows only some of them as `<none>:<none>`. On one host that was 1 of 236. It now also asks for `docker image ls --filter dangling=true`, Docker's own set. Each image is still removed on its own with `docker rmi`, never forced, and only while no runner is busy.
 
 ## 0.3.0
 
