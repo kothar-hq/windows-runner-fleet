@@ -41,7 +41,7 @@ A self-hosted runner with the Docker pipe is **administrator on the host**. Any 
 Download `RunnerFleet-<version>.zip` and `SHA256SUMS` from a [release](https://github.com/kothar-hq/windows-runner-fleet/releases), check the hash, and import the `RunnerFleet` folder inside:
 
 ```pwsh
-$version = '0.3.0'
+$version = '0.4.0'
 $base = "https://github.com/kothar-hq/windows-runner-fleet/releases/download/v$version"
 curl.exe -fsSLO "$base/RunnerFleet-$version.zip"
 curl.exe -fsSLO "$base/SHA256SUMS"
