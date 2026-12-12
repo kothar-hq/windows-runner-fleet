@@ -727,22 +727,35 @@ function Get-FleetImage {
     <#
     .SYNOPSIS
     Every image on the host, one object per tag (or one for an untagged image): Id, Reference, Dangling and Created.
+    .DESCRIPTION
+    The dangling images are Docker's own set, docker image ls --filter dangling=true: the images Docker's own image
+    cleanup command would remove. A plain docker image ls shows only some of them as <none>:<none>. On a Windows host on 2026-12-12 it showed
+    1, while the filter returned 236 (issue #17), so the filter's IDs are added as dangling images too.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param()
-    $lines = docker image ls --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedAt}}'
+    $format = '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedAt}}'
+    $lines = docker image ls --no-trunc --format $format
     if ($LASTEXITCODE) { throw "docker image ls failed: $LASTEXITCODE" }
-    foreach ($line in $lines) {
+    $danglingLines = docker image ls --no-trunc --filter dangling=true --format $format
+    if ($LASTEXITCODE) { throw "docker image ls --filter dangling=true failed: $LASTEXITCODE" }
+    $danglingIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in $danglingLines) { if (-not [string]::IsNullOrWhiteSpace($line)) { [void]$danglingIds.Add(($line -split '\|', 2)[0]) } }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in @($lines) + @($danglingLines)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $id, $repository, $tag, $created = $line -split '\|', 4
         $tagged = $repository -ne '<none>' -and $tag -ne '<none>'
+        # One object per tag; an untagged image once, whichever listing showed it
+        if (-not $tagged -and -not $seen.Add($id)) { continue }
+        if ($tagged -and -not $seen.Add("$id|${repository}:$tag")) { continue }
         [pscustomobject]@{
             Id         = $id
             Repository = $repository
             Tag        = $tag
             Reference  = $tagged ? "${repository}:$tag" : $null
-            Dangling   = $repository -eq '<none>' -and $tag -eq '<none>'
+            Dangling   = -not $tagged -and ($danglingIds.Contains($id) -or ($repository -eq '<none>' -and $tag -eq '<none>'))
             Created    = ConvertFrom-DockerCreatedAt $created
         }
     }
