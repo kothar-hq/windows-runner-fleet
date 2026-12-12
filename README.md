@@ -266,7 +266,7 @@ make lint   # markdownlint, ADR validation, PSScriptAnalyzer
 make test   # Pester
 ```
 
-The repository uses PowerShell only ([PLT-0003](docs/adr/platform/PLT-0003-the-repository-uses-powershell-only.md)). The compose tests read YAML with the `powershell-yaml` module, which `make test` needs once: `Install-PSResource powershell-yaml -Version 0.4.12 -TrustRepository`. The ADR validator is `scripts/Test-Adr.ps1`.
+The repository uses PowerShell only ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)). The compose tests read YAML with the `powershell-yaml` module, which `make test` needs once: `Install-PSResource powershell-yaml -Version 0.4.12 -TrustRepository`. The ADR validator is `scripts/Test-Adr.ps1`.
 
 A release is a merged pull request that changes `ModuleVersion` in `RunnerFleet.psd1`, with a matching section in [CHANGELOG.md](CHANGELOG.md) ([OP-0003](docs/adr/operational/OP-0003-releases-and-distribution.md)). Comments in the compose files that cite "ADR 00NN" refer to windows-nano-demos' [ADRs](https://github.com/zippy1981/windows-nano-demos/tree/main/docs/adr); this repository's are in [docs/adr](docs/adr/README.md).
 
