@@ -1,7 +1,7 @@
 name: ci
 
 # Everything runs on GitHub-hosted runners (no self-hosted leg: see SEC-0001). Markdown and ADRs are checked by the
-# template's markdown-lint.yml and adr-governance.yml (the ADR validator is scripts/Test-Adr.ps1, PLT-0003).
+# template's markdown-lint.yml and adr-governance.yml (the ADR validator is scripts/Test-Adr.ps1, PLT-0004).
 on:
   pull_request:
   push:
@@ -58,7 +58,7 @@ jobs:
       - name: Install Pester
         shell: pwsh
         run: Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Force -Scope CurrentUser -SkipPublisherCheck
-      # tests/ComposeFiles.Tests.ps1 reads the compose files' YAML with powershell-yaml (PLT-0003)
+      # tests/ComposeFiles.Tests.ps1 reads the compose files' YAML with powershell-yaml (PLT-0004)
       - name: Install powershell-yaml
         shell: pwsh
         run: Install-PSResource powershell-yaml -Version $env:POWERSHELL_YAML_VERSION -Repository PSGallery -TrustRepository
