@@ -7,5 +7,5 @@ Read `AGENTS.md` first. This file adds Claude-specific defaults.
 - Use `adr` before/when making significant decisions.
 - Use `markdown-fixer` or markdownlint commands before committing markdown.
 - Keep skills small and composable.
-- PowerShell only: no Python, `uv` or pytest ([PLT-0003](docs/adr/platform/PLT-0003-the-repository-uses-powershell-only.md)).
+- PowerShell only: no Python, `uv` or pytest ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)).
   Check with `make lint` and `make test`.

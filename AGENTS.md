@@ -20,7 +20,7 @@ in sync with `.claude/`.
   `Superseded by`) and only when moving to `Superseded`.
 - Markdown must pass markdownlint with repo config; do not disable rules to pass.
 - PowerShell only: scripts, tests and CI helpers are PowerShell 7.4+ with Pester 5 and PSScriptAnalyzer;
-  no Python, `uv` or pytest ([PLT-0003](docs/adr/platform/PLT-0003-the-repository-uses-powershell-only.md)).
+  no Python, `uv` or pytest ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)).
 - No secrets in code, logs, or commits.
 - Never run destructive infra commands (`terraform apply/destroy`, publish,
   production deploy) without explicit user confirmation.
