@@ -772,9 +772,20 @@ function Get-ContainerImageId {
     $containers = @(docker ps -a -q --no-trunc)
     if ($LASTEXITCODE) { throw "docker ps failed: $LASTEXITCODE" }
     if (-not $containers) { return }
-    $ids = @(docker inspect --format '{{.Image}}' @containers)
-    if ($LASTEXITCODE) { throw "docker inspect failed: $LASTEXITCODE" }
-    $ids | Where-Object { $_ } | Select-Object -Unique
+    $ids = @(docker inspect --format '{{.Image}}' @containers 2>$null)
+    if ($LASTEXITCODE) {
+        # One container removed after docker ps (CI jobs create and remove them all the time) fails the whole call.
+        # Ask again one at a time, and skip only those docker says no longer exist: a container that's gone no longer
+        # holds its image. Any other error still throws, so a failed check is never read as "not in use".
+        $ids = foreach ($container in $containers) {
+            $output = @(docker inspect --format '{{.Image}}' $container 2>&1)
+            if (-not $LASTEXITCODE) { $output | Where-Object { $_ -is [string] }; continue }
+            $message = ($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' '
+            if ($message -match 'No such (container|object)') { Write-Verbose "skipping container $container, removed since docker ps"; continue }
+            throw "docker inspect $container failed: $LASTEXITCODE $message"
+        }
+    }
+    @($ids) | Where-Object { $_ } | Select-Object -Unique
 }
 
 function Get-FleetProtectedImageId {
@@ -1667,6 +1678,212 @@ function Invoke-FleetMaintenance {
     [pscustomobject]$result
 }
 
+# A string as a PowerShell single-quoted literal.
+function ConvertTo-FleetQuoted([string]$Text) { "'" + $Text.Replace("'", "''") + "'" }
+
+function Get-FleetMaintenanceTaskCommand {
+    <#
+    .SYNOPSIS
+    The PowerShell the maintenance task runs: Invoke-FleetMaintenance under a transcript, with an exit code from the result.
+    .DESCRIPTION
+    Exit codes: 0 Completed, 1 Busy (still busy after -Wait), 2 an error. Uses only single quotes, so it fits inside the
+    double-quoted -Command argument of the task's action.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [Parameter(Mandatory)][string]$LogDirectory,
+        [Parameter(Mandatory)][timespan]$Wait,
+        [timespan]$StaleCiOlderThan,
+        [switch]$IncludeOrphanReport
+    )
+    $invoke = "Invoke-FleetMaintenance -ConfigPath $(ConvertTo-FleetQuoted $ConfigPath) -Wait $(ConvertTo-FleetQuoted $Wait.ToString('c'))"
+    if ($PSBoundParameters.ContainsKey('StaleCiOlderThan')) { $invoke += " -StaleCiOlderThan $(ConvertTo-FleetQuoted $StaleCiOlderThan.ToString('c'))" }
+    if ($IncludeOrphanReport) { $invoke += ' -IncludeOrphanReport' }
+    $logs = ConvertTo-FleetQuoted $LogDirectory
+    # try, catch and finally are one statement, so they're joined by a space, not a semicolon.
+    $try = @(
+        "try { Import-Module $(ConvertTo-FleetQuoted $ManifestPath) -ErrorAction Stop; `$r = $invoke -ErrorAction Stop; `$r | Format-List Status, FreeGBBefore, FreeGBAfter, RemovedCount, KeptCount, RefusedCount, BusyRunners | Out-Host; `$code = if (`$r.Status -eq 'Completed') { 0 } else { 1 } }"
+        "catch { Write-Warning (`$_ | Out-String) }"
+        'finally { Stop-Transcript | Out-Null }'
+    ) -join ' '
+    @(
+        "`$code = 2"
+        "New-Item -ItemType Directory -Force -Path $logs | Out-Null"
+        "Start-Transcript -LiteralPath (Join-Path $logs ('maintenance-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')) | Out-Null"
+        $try
+        "exit `$code"
+    ) -join '; '
+}
+
+function Get-FleetPwshPath {
+    <#
+    .SYNOPSIS
+    The pwsh.exe a scheduled task should run: this session's, or for a Microsoft Store install, its stable alias.
+    .DESCRIPTION
+    A Store install runs from C:\Program Files\WindowsApps\Microsoft.PowerShell_<version>_..., a folder that goes
+    away when the Store updates PowerShell. Its app execution alias in <LocalAppData>\Microsoft\WindowsApps doesn't.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [string]$Path = (Get-Process -Id $PID).Path,
+        [string]$LocalAppData = $env:LOCALAPPDATA
+    )
+    if ($Path -match '\\WindowsApps\\Microsoft\.PowerShell(Preview)?_[^\\]+\\(pwsh(-preview)?\.exe)$') {
+        $alias = Join-Path $LocalAppData "Microsoft\WindowsApps\$($Matches[2])"
+        if (Test-Path -LiteralPath $alias) { return $alias }
+        Write-Warning "pwsh runs from the Microsoft Store folder $Path, which changes on every update, and its alias $alias is missing. Register the task again after PowerShell updates, or install PowerShell from its MSI."
+    }
+    $Path
+}
+
+function Test-FleetDockerReachable {
+    <#
+    .SYNOPSIS
+    Whether this process can reach the Docker engine (its server answers docker version).
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    $PSNativeCommandUseErrorActionPreference = $false
+    $os = docker version --format '{{.Server.Os}}' 2>$null
+    -not $LASTEXITCODE -and [bool]"$os".Trim()
+}
+
+function Register-FleetMaintenanceTask {
+    <#
+    .SYNOPSIS
+    Registers a weekly scheduled task on this host that runs Invoke-FleetMaintenance, as the current user.
+    .DESCRIPTION
+    Run it once on the host. The task runs Invoke-FleetMaintenance with the same safety rules as running it by hand
+    (OP-0004): it waits up to -Wait for the runners to go idle, removes dangling images (and, with -StaleCiOlderThan,
+    stale CI images) one by one with docker rmi, and never prunes. OP-0005 records why the module now registers the
+    task.
+
+    The task:
+    - runs as the current user, only while that user is logged on (logon type Interactive). Invoke-FleetMaintenance
+      asks GitHub through gh, and gh keeps its login in the user's credential store, which a task that runs while the
+      user is logged off can't read;
+    - runs without elevation, unless -IncludeOrphanReport, which needs it. Without elevation the user must be able to
+      reach the Docker pipe, for example as a member of the group named by "group" in the engine's daemon.json. When
+      this session isn't elevated and can't reach Docker, registering fails; when it is elevated, it warns, because
+      elevation hides the problem;
+    - runs pwsh from this session (the same executable; for a Microsoft Store install, its alias in
+      <LocalAppData>\Microsoft\WindowsApps, which survives updates) with -NoProfile, imports this copy of the module by
+      its manifest's full path, and writes a transcript per run to -LogDirectory;
+    - exits 0 when maintenance completed, 1 when runners were still busy after -Wait, and 2 on an error, so the last
+      run result in Task Scheduler shows which;
+    - starts as soon as possible after a missed run, ignores a new run while one is running, and is stopped after
+      -Wait plus two hours.
+
+    It refuses to replace an existing task with the same name and path unless -Force. Remove it with
+    Unregister-ScheduledTask -TaskName <name> -TaskPath <path>. -WhatIf shows the task's command and changes nothing.
+
+    Returns the task's name, path, user, run level, schedule, the command it runs, and the log directory.
+    .PARAMETER ConfigPath
+    The fleet's configuration file. It is checked now, and the task uses its full path. Defaults to
+    $env:RUNNER_FLEET_CONFIG.
+    .PARAMETER TaskName
+    The scheduled task's name. Defaults to 'RunnerFleet maintenance'.
+    .PARAMETER TaskPath
+    The Task Scheduler folder. Defaults to \RunnerFleet\.
+    .PARAMETER DaysOfWeek
+    The days the task runs. Defaults to Sunday.
+    .PARAMETER At
+    The time of day the task runs. Defaults to 03:00.
+    .PARAMETER Wait
+    How long each run waits for busy runners to go idle (Invoke-FleetMaintenance -Wait). Defaults to two hours.
+    .PARAMETER StaleCiOlderThan
+    Also remove stale CI images older than this (Invoke-FleetMaintenance -StaleCiOlderThan). Off by default.
+    .PARAMETER IncludeOrphanReport
+    Also report orphaned layer folders. Makes the task run elevated, so it must be registered from an elevated session.
+    .PARAMETER LogDirectory
+    Where each run's transcript is written. Defaults to RunnerFleet\maintenance under the user's local application
+    data folder.
+    .PARAMETER Force
+    Replace an existing task with the same name and path.
+    .EXAMPLE
+    Register-FleetMaintenanceTask -ConfigPath C:\fleet\fleet.psd1 -WhatIf
+    .EXAMPLE
+    Register-FleetMaintenanceTask -ConfigPath C:\fleet\fleet.psd1 -DaysOfWeek Sunday, Wednesday -At 02:30 -StaleCiOlderThan 7.00:00:00
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param(
+        [string]$ConfigPath,
+        [ValidateNotNullOrEmpty()][string]$TaskName = 'RunnerFleet maintenance',
+        [ValidatePattern('^\\(.+\\)?$')][string]$TaskPath = '\RunnerFleet\',
+        [ValidateNotNullOrEmpty()][DayOfWeek[]]$DaysOfWeek = @([DayOfWeek]::Sunday),
+        [datetime]$At = [datetime]::Today.AddHours(3),
+        [ValidateScript({ if ($_ -lt [timespan]::Zero) { throw '-Wait must not be negative' } $true })][timespan]$Wait = [timespan]::FromHours(2),
+        [ValidateScript({ if ($_ -le [timespan]::Zero) { throw '-StaleCiOlderThan must be longer than zero' } $true })][timespan]$StaleCiOlderThan,
+        [switch]$IncludeOrphanReport,
+        [string]$LogDirectory,
+        [switch]$Force
+    )
+    if (-not $IsWindows) { throw 'Register-FleetMaintenanceTask needs Windows: it registers a Task Scheduler task.' }
+    if (-not $ConfigPath) { $ConfigPath = $env:RUNNER_FLEET_CONFIG }
+    if (-not $ConfigPath) { throw 'Name the fleet configuration with -ConfigPath or $env:RUNNER_FLEET_CONFIG: the task needs a file to read.' }
+    $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
+    $null = Get-FleetConfig -Path $ConfigPath
+    if (-not $LogDirectory) { $LogDirectory = Join-Path $env:LOCALAPPDATA 'RunnerFleet\maintenance' }
+    $LogDirectory = [IO.Path]::GetFullPath($LogDirectory)
+    $manifest = Join-Path $MyInvocation.MyCommand.Module.ModuleBase 'RunnerFleet.psd1'
+
+    $elevated = Test-FleetElevated
+    $runLevel = $IncludeOrphanReport ? 'Highest' : 'Limited'
+    if ($IncludeOrphanReport -and -not $elevated) {
+        throw '-IncludeOrphanReport makes the task run elevated, and only an elevated session can register that. Rerun as an administrator, or leave out -IncludeOrphanReport.'
+    }
+    if ($runLevel -eq 'Limited') {
+        if (-not $elevated -and -not (Test-FleetDockerReachable)) {
+            throw "This session can't reach the Docker engine without elevation, so neither could the task. Give this user access to the Docker pipe (for example the group named by 'group' in the engine's daemon.json), then register again."
+        }
+        if ($elevated) {
+            Write-Warning "The task runs without elevation. This session is elevated, so it can't tell whether $([Environment]::UserName) can reach the Docker pipe without it. Check from a non-elevated session with: docker version"
+        }
+    }
+
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
+    if ($existing -and -not $Force) { throw "A task named '$TaskName' already exists in $TaskPath. Pass -Force to replace it." }
+
+    $commandArgs = @{ ManifestPath = $manifest; ConfigPath = $ConfigPath; LogDirectory = $LogDirectory; Wait = $Wait; IncludeOrphanReport = $IncludeOrphanReport }
+    if ($PSBoundParameters.ContainsKey('StaleCiOlderThan')) { $commandArgs.StaleCiOlderThan = $StaleCiOlderThan }
+    $command = Get-FleetMaintenanceTaskCommand @commandArgs
+    $pwsh = Get-FleetPwshPath
+    $argument = "-NoProfile -NonInteractive -Command `"$command`""
+    $schedule = "Weekly on $($DaysOfWeek -join ', ') at $($At.ToString('HH:mm'))"
+    $result = [pscustomobject]@{
+        TaskName     = $TaskName
+        TaskPath     = $TaskPath
+        User         = $user
+        RunLevel     = $runLevel
+        Schedule     = $schedule
+        Execute      = $pwsh
+        Argument     = $argument
+        LogDirectory = $LogDirectory
+        Registered   = $false
+    }
+    if (-not $PSCmdlet.ShouldProcess("$TaskPath$TaskName", "register a scheduled task as $user, $schedule, running: $command")) {
+        return $result
+    }
+
+    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $argument
+    $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $DaysOfWeek -At $At
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $runLevel
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -MultipleInstances IgnoreNew -ExecutionTimeLimit ($Wait + [timespan]::FromHours(2))
+    $description = "Invoke-FleetMaintenance for $ConfigPath (RunnerFleet). Exit 0 completed, 1 runners busy, 2 error. Logs: $LogDirectory"
+    $null = Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action -Trigger $trigger -Principal $principal `
+        -Settings $settings -Description $description -Force:$Force
+    $result.Registered = $true
+    $result
+}
+
 # Removes one Test-FleetCompose project's containers, volumes and network by name, without its compose environment.
 function Remove-FleetTestProject {
     [CmdletBinding(SupportsShouldProcess)]
@@ -1866,4 +2083,4 @@ function Test-FleetCompose {
 }
 
 Export-ModuleMember -Function Get-FleetConfig, Test-FleetConfig, Install-Compose, Test-FleetDiskSpace, Start-RunnerFleet,
-    Start-RepoRunner, Stop-ActionRunner, Set-RunnerCount, Invoke-FleetMaintenance, Test-FleetCompose -Alias Start-RepoRunners, Stop-ActionRunners
+    Start-RepoRunner, Stop-ActionRunner, Set-RunnerCount, Invoke-FleetMaintenance, Register-FleetMaintenanceTask, Test-FleetCompose -Alias Start-RepoRunners, Stop-ActionRunners

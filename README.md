@@ -117,6 +117,7 @@ Set `RUNNER_FLEET_CONFIG` to the file's path to leave out `-ConfigPath`.
 | `Stop-ActionRunner` | Waits until GitHub reports each selected runner idle, then stops its container |
 | `Test-FleetDiskSpace` | Free space on Docker's data-root drive against the minimum |
 | `Invoke-FleetMaintenance` | When no runner is busy, removes dangling images (and optionally stale CI images) one by one with `docker rmi`, and reports free space, what was kept and why; `-WhatIf` shows the plan |
+| `Register-FleetMaintenanceTask` | Registers a weekly scheduled task that runs `Invoke-FleetMaintenance` as you, with a log and an exit code per run; `-WhatIf` shows the task's command |
 | `Install-Compose` | Downloads the pinned `docker-compose.exe` and checks its SHA-256 |
 | `Test-FleetCompose` | Tests the compose files end to end under a throwaway project, without registering runners |
 
@@ -215,20 +216,22 @@ What it does, in order:
 
 It returns one object: `Status` (`Completed` or `Busy`), `FreeGBBefore`, `FreeGBAfter`, `Removed`, `WouldRemove`, `Kept` (each with a `Category` and `Reason`), the counts, `SystemDf`, `BusyRunners` and `OrphanReport`. A busy host is a status, not an error, so a script decides what to do.
 
-To run it every week between jobs, use a scheduled task on the host that waits up to two hours for the runners to go idle, and sets the exit code from the result. Create the task yourself: the module never installs one.
+To run it every week between jobs, register a scheduled task with `Register-FleetMaintenanceTask` ([OP-0005](docs/adr/operational/OP-0005-the-module-registers-the-weekly-maintenance-task-on-request.md)). Check what it will run first:
 
 ```pwsh
-# C:\fleet\Invoke-Weekly.ps1: run elevated as an administrator who is logged in to gh
-Import-Module C:\fleet\modules\RunnerFleet
-$result = Invoke-FleetMaintenance -ConfigPath C:\fleet\fleet.psd1 -Wait 02:00:00 -StaleCiOlderThan 7.00:00:00 -IncludeOrphanReport
-if ($result.Status -ne 'Completed') { exit 1 }   # still busy: try again next week, or run it by hand
+Register-FleetMaintenanceTask -ConfigPath C:\fleet\fleet.psd1 -WhatIf
+Register-FleetMaintenanceTask -ConfigPath C:\fleet\fleet.psd1 -StaleCiOlderThan 7.00:00:00
 ```
 
-```pwsh
-$action  = New-ScheduledTaskAction -Execute pwsh.exe -Argument '-NoProfile -File C:\fleet\Invoke-Weekly.ps1'
-$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 03:00
-Register-ScheduledTask -TaskName 'RunnerFleet maintenance' -Action $action -Trigger $trigger -RunLevel Highest
-```
+The task:
+
+- runs `Invoke-FleetMaintenance` weekly (default Sunday at 03:00; `-DaysOfWeek`, `-At`), waiting up to `-Wait` (default two hours) for the runners to go idle, with `-StaleCiOlderThan` if you give it;
+- runs **as you, only while you're logged on**, because `gh` keeps its login in your credential store, which a task running while you're logged off can't read. No password is stored;
+- runs **without elevation**, so your account must be able to reach the Docker pipe without it: for example as a member of the group named by `"group"` in the engine's `daemon.json` ([#22](https://github.com/kothar-hq/windows-runner-fleet/issues/22)). Registering from a non-elevated session that can't reach Docker fails; registering from an elevated one warns. `-IncludeOrphanReport` makes the task run elevated, and must be registered from an elevated session;
+- writes a transcript per run to `-LogDirectory` (default `%LOCALAPPDATA%\RunnerFleet\maintenance`) and exits 0 (completed), 1 (runners still busy after `-Wait`) or 2 (an error), which Task Scheduler shows as the last run result;
+- starts after a missed run when the host is next available, ignores a second instance, and stops after `-Wait` plus two hours.
+
+It is registered in the `\RunnerFleet\` folder as `RunnerFleet maintenance` (`-TaskPath`, `-TaskName`), and an existing one is replaced only with `-Force`. It points at this copy of the module, so register again with `-Force` after installing a new release. Remove it with `Unregister-ScheduledTask -TaskName 'RunnerFleet maintenance' -TaskPath '\RunnerFleet\'`.
 
 A job could still start between the check and a removal. Pick a quiet time, and remember that `docker rmi` refuses an image a container uses.
 
@@ -237,6 +240,7 @@ A job could still start between the check and a removal. Pick a quiet time, and 
 Whatever the configuration says, the module:
 
 - never runs `docker ... prune`, and deletes only the images `Invoke-FleetMaintenance` removes, one at a time with `docker rmi`, when no runner is busy;
+- registers a scheduled task only when you run `Register-FleetMaintenanceTask`, and that task only runs `Invoke-FleetMaintenance`;
 - never starts, scales or stops a compose project or container whose name doesn't start with `Prefix`, or a hand-started container that doesn't match `HandStarted`;
 - stops runners only after GitHub reports them idle, unless `-Force`, and a container that runs several only when all of them are idle;
 - refuses to start runners on a low disk, unless `-SkipDiskCheck`;
