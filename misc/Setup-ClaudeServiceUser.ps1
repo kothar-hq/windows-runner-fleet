@@ -6,41 +6,86 @@
   Remote Control server at boot, so you can drive it from Claude desktop / mobile.
 
 .DESCRIPTION
-  Gives that user ONLY:
-    * access to the dockerd named pipe (via a docker-users group + daemon.json "group")
-    * rights to query/start/stop the Docker service (service ACL, nothing else)
-    * read-only VSS info, via a SYSTEM-run snapshot task it may trigger (default),
-      or Backup Operators membership (-Vss BackupOperators, much broader)
-    * Modify rights on one work folder
+  Every right is granted to a local GROUP, never to the user's own SID, so other
+  accounts can be given the same rights by group membership alone:
+
+    docker-users            dockerd named pipe (daemon.json "group")
+    dockerd-administrators  query/start/stop the Docker service (service ACL) and
+                            Modify on the Docker config folder (daemon.json)
+    vss-readers             trigger a SYSTEM-run task that lists VSS shadow copies,
+                            shadow storage and volume sizes, and read its output
+
+  The user is made a member of all three, plus Modify on one work folder.
   SSH keys are NOT granted here; use Grant-ClaudeSshKey.ps1 when you want to.
 
-  Safe to re-run (idempotent). Run from an elevated Windows PowerShell / pwsh.
+  Safe to re-run (idempotent). Re-running also strips any per-user ACEs left by the
+  earlier version of this script. Run from an elevated Windows PowerShell / pwsh.
 
 .NOTES
   docker-users membership is effectively administrator on the host: a container can
-  bind-mount C:\ and run as ContainerAdministrator. Treat svc-claude as an admin
-  you are choosing not to name one.
+  bind-mount C:\ and run as ContainerAdministrator. dockerd-administrators can edit
+  daemon.json (including its "group" key) and restart dockerd to apply it. Treat
+  members of either group as admins you are choosing not to name one.
+
+  Group membership is read at logon: restart the ClaudeRC service/task after
+  changing who is in these groups.
 #>
 [CmdletBinding()]
 param(
-    [string]$UserName      = 'svc-claude',
-    [string]$WorkDir       = 'C:\ClaudeWork',
-    [string]$DockerService = 'docker',
-    [ValidateSet('Broker', 'BackupOperators', 'None')][string]$Vss = 'Broker',
-    [string]$SessionName   = "$env:COMPUTERNAME-claude",
-    [ValidateSet('Nssm', 'Task')][string]$Runner = 'Nssm',   # Nssm needs nssm.exe on PATH
+    [string]$UserName        = 'svc-claude',
+    [string]$WorkDir         = 'C:\ClaudeWork',
+    [string]$DockerService   = 'docker',
+    [string]$DockerConfigDir = 'C:\ProgramData\docker\config',
+    [ValidateSet('Broker', 'None')][string]$Vss = 'Broker',
+    [string]$SessionName     = "$env:COMPUTERNAME-claude",
+    [ValidateSet('Nssm', 'Task', 'None')][string]$Runner = 'Nssm',   # Nssm needs nssm.exe on PATH; None = rights only
+    [securestring]$Password,                                         # prompted for if omitted
     [switch]$RestartDocker
 )
 
 $ErrorActionPreference = 'Stop'
-$Root      = 'C:\ProgramData\ClaudeRC'
-$DockerGrp = 'docker-users'
-$VssTask   = 'ClaudeRC-VssSnapshot'
-$RcTask    = 'ClaudeRC'
+$Root         = 'C:\ProgramData\ClaudeRC'
+$DockerGrp    = 'docker-users'
+$DockerAdmGrp = 'dockerd-administrators'
+$VssGrp       = 'vss-readers'
+$VssTask      = 'ClaudeRC-VssSnapshot'
+$RcTask       = 'ClaudeRC'
 
 function Add-ToGroup([string]$Group) {
     try { Add-LocalGroupMember -Group $Group -Member $UserName -ErrorAction Stop }
     catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
+}
+
+function Get-OrNewGroup([string]$Name, [string]$Description) {
+    $g = Get-LocalGroup -Name $Name -ErrorAction SilentlyContinue
+    if (-not $g) { $g = New-LocalGroup -Name $Name -Description $Description }
+    $g.SID.Value
+}
+
+function Set-ProtectedAcl([string]$Path, [string[]]$Grants, [switch]$Recurse) {
+    # Owner Administrators; DACL = SYSTEM:F + Administrators:F + $Grants, no inheritance from parent.
+    # -Recurse resets everything below to inherit from $Path (drops stray owners/ACEs).
+    New-Item -ItemType Directory $Path -Force | Out-Null
+    $own = @($Path, '/setowner', '*S-1-5-32-544', '/C', '/Q') + $(if ($Recurse) { '/T' } else { @() })
+    icacls @own | Out-Null
+    if ($Recurse) { Get-ChildItem $Path -Force | ForEach-Object { icacls $_.FullName /reset /T /C /Q | Out-Null } }
+    $g = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F') + $Grants
+    $args2 = @($Path, '/inheritance:r', '/grant:r') + $g + '/Q'
+    icacls @args2 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
+}
+
+function Remove-ServiceAce([string]$Name, [string]$Sid) {
+    # Drops any allow-ACE for $Sid from the service DACL (cleanup of per-user grants).
+    $raw  = (& sc.exe sdshow $Name) -join ''
+    $sddl = ($raw -split '\s+' | Where-Object { $_ -like 'D:*' } | Select-Object -First 1)
+    if (-not $sddl) { return }
+    $newSddl = [regex]::Replace($sddl, '\(A;[^)]*;;;' + [regex]::Escape($Sid) + '\)', '')
+    if ($newSddl -ne $sddl) {
+        & sc.exe sdset $Name $newSddl | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc sdset failed for '$Name'" }
+        Write-Host "  removed per-user ACE for $Sid from service '$Name'"
+    }
 }
 
 function Grant-LogonRight([string]$Right, [string]$Sid) {
@@ -77,7 +122,8 @@ function Grant-ServiceControl([string]$Name, [string]$Sid) {
 
 # ---------------------------------------------------------------- 1. user
 Write-Host "[1/6] Local user '$UserName'"
-$sec   = Read-Host "Password for '$UserName' (new or existing; handed to Windows for the service/task, not saved by this script)" -AsSecureString
+$sec   = if ($Password) { $Password } else {
+    Read-Host "Password for '$UserName' (new or existing; handed to Windows for the service/task, not saved by this script)" -AsSecureString }
 $plain = ([System.Net.NetworkCredential]::new('', $sec)).Password
 $user  = Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue
 if (-not $user) {
@@ -88,16 +134,17 @@ if (-not $user) {
 }
 $sid = $user.SID.Value
 Add-ToGroup (Get-LocalGroup -SID 'S-1-5-32-545').Name      # Users
-Grant-LogonRight $(if ($Runner -eq 'Nssm') { 'SeServiceLogonRight' } else { 'SeBatchLogonRight' }) $sid
+switch ($Runner) {
+    'Nssm' { Grant-LogonRight 'SeServiceLogonRight' $sid }
+    'Task' { Grant-LogonRight 'SeBatchLogonRight' $sid }
+}
 
 # ---------------------------------------------------------------- 2. dockerd pipe
 Write-Host "[2/6] dockerd named pipe access via '$DockerGrp'"
-if (-not (Get-LocalGroup -Name $DockerGrp -ErrorAction SilentlyContinue)) {
-    New-LocalGroup -Name $DockerGrp -Description 'May use the dockerd named pipe (admin-equivalent)' | Out-Null
-}
+$null = Get-OrNewGroup $DockerGrp 'May use the dockerd named pipe (admin-equivalent)'
 Add-ToGroup $DockerGrp
 
-$cfgPath = 'C:\ProgramData\docker\config\daemon.json'
+$cfgPath = Join-Path $DockerConfigDir 'daemon.json'
 New-Item -ItemType Directory (Split-Path $cfgPath) -Force | Out-Null
 $raw = if (Test-Path $cfgPath) { Get-Content $cfgPath -Raw } else { '' }
 $cfg = if ($raw -and $raw.Trim()) { $raw | ConvertFrom-Json } else { [pscustomobject]@{} }
@@ -112,21 +159,28 @@ if (($curGroup -split ',') -notcontains $DockerGrp) {
 }
 
 # ---------------------------------------------------------------- 3. restart docker service
-Write-Host "[3/6] Start/stop rights on service '$DockerService'"
+Write-Host "[3/6] '$DockerAdmGrp': start/stop '$DockerService', Modify on $DockerConfigDir"
+$dockerAdmSid = Get-OrNewGroup $DockerAdmGrp 'Start/stop Docker service; edit its config dir'
+Add-ToGroup $DockerAdmGrp
 if (Get-Service -Name $DockerService -ErrorAction SilentlyContinue) {
-    Grant-ServiceControl $DockerService $sid
+    Remove-ServiceAce $DockerService $sid
+    Grant-ServiceControl $DockerService $dockerAdmSid
 } else {
-    Write-Warning "Service '$DockerService' not found. If dockerd isn't registered yet: dockerd --register-service"
+    Write-Warning "Service '$DockerService' not found. If dockerd isn't registered yet: dockerd --register-service, then re-run."
 }
+# ProgramData lets every user create files in subfolders; make write access group-only.
+Set-ProtectedAcl $DockerConfigDir @("*${dockerAdmSid}:(OI)(CI)M", '*S-1-5-32-545:(OI)(CI)RX')
 
 # ---------------------------------------------------------------- 4. VSS
-Write-Host "[4/6] VSS access mode: $Vss"
+Write-Host "[4/6] '$VssGrp': VSS access mode $Vss"
+$vssSid = Get-OrNewGroup $VssGrp 'Read-only VSS shadow/storage/volume info'
+Add-ToGroup $VssGrp
+# $Root holds scripts run as SYSTEM: admin-owned, Users read-only, or any user who
+# pre-created it (ProgramData allows that) could edit Collect-Vss.ps1 and get SYSTEM.
 New-Item -ItemType Directory "$Root\vss" -Force | Out-Null
+Set-ProtectedAcl $Root @('*S-1-5-32-545:(OI)(CI)RX') -Recurse
+Set-ProtectedAcl "$Root\vss" @("*${vssSid}:(OI)(CI)R")           # vss-readers only, no Users
 switch ($Vss) {
-    'BackupOperators' {
-        Add-ToGroup (Get-LocalGroup -SID 'S-1-5-32-551').Name
-        Write-Warning 'Backup Operators grants SeBackupPrivilege: svc-claude can read ANY file on disk (incl. registry hives).'
-    }
     'Broker' {
         @'
 $out = 'C:\ProgramData\ClaudeRC\vss'
@@ -158,9 +212,9 @@ Get-Content $f -Raw
         Register-ScheduledTask -TaskName $VssTask -Action $act -Principal $pri -Force | Out-Null
         $ts = New-Object -ComObject Schedule.Service
         $ts.Connect()
-        $ts.GetFolder('\').GetTask($VssTask).SetSecurityDescriptor("D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;$sid)", 0)
-        icacls "$Root\vss" /grant "*${sid}:(OI)(CI)R" | Out-Null
+        $ts.GetFolder('\').GetTask($VssTask).SetSecurityDescriptor("D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;$vssSid)", 0)
     }
+    'None' { }
 }
 
 # ---------------------------------------------------------------- 5. work dir + wrapper
@@ -172,9 +226,10 @@ $claudeMd = Join-Path $WorkDir 'CLAUDE.md'
 if (-not (Test-Path $claudeMd)) {
 @"
 # Host notes (Windows, runs as local user $UserName, not an administrator)
-- Docker: ``docker`` works via the dockerd named pipe (docker-users group).
-- Restart Docker: ``Restart-Service $DockerService`` (you have start/stop rights on that one service only).
-- VSS: run ``powershell -File $Root\Get-VssShadows.ps1`` for shadow copies and storage as JSON (read-only; mode: $Vss).
+- Docker: ``docker`` works via the dockerd named pipe ($DockerGrp group).
+- Restart Docker: ``Restart-Service $DockerService`` ($DockerAdmGrp group: start/stop on that one service only).
+- Docker config: you may edit ``$cfgPath`` ($DockerAdmGrp); restart the service to apply. Keep ``"group"`` intact.
+- VSS: run ``powershell -File $Root\Get-VssShadows.ps1`` for shadow copies, storage and volume sizes as JSON ($VssGrp group; read-only; mode: $Vss).
 - SSH keys are only present while the owner has granted them in ~\.ssh. If a key is missing, ask; do not look elsewhere.
 - Everything else needs an administrator. Ask the user rather than trying to work around it.
 "@ | Set-Content $claudeMd -Encoding UTF8
@@ -215,6 +270,8 @@ if ($Runner -eq 'Nssm') {
     & $nssm set $RcTask AppRestartDelay 30000 *> $null
     & $nssm set $RcTask Description "Claude Code Remote Control as $UserName" *> $null
     $startCmd = "Start-Service $RcTask"
+} elseif ($Runner -eq 'None') {
+    $startCmd = '(no runner registered: -Runner None)'
 } else {
     $act = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Root\Start-ClaudeRC.ps1`""
@@ -241,5 +298,7 @@ Done. One-time interactive steps, as $UserName (the boot task can't answer promp
   5. Back in your admin shell:  $startCmd
   6. Open the Claude app > Code, look for the session named '$SessionName'.
 
-Verify (as $UserName):  docker version ; Restart-Service $DockerService
+Verify (as $UserName):  whoami /groups | findstr /i "$DockerGrp $DockerAdmGrp $VssGrp"
+                        docker version ; Restart-Service $DockerService
+                        powershell -File $Root\Get-VssShadows.ps1
 "@
