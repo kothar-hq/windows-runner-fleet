@@ -4,6 +4,9 @@ All notable changes to RunnerFleet. Versions follow [Semantic Versioning](https:
 
 ## Unreleased
 
+- `Register-FleetMaintenanceTask` registers a weekly scheduled task that runs `Invoke-FleetMaintenance` as the current user, only while logged on (so `gh` can read its login), without elevation unless `-IncludeOrphanReport`. Each run writes a transcript to `-LogDirectory` and exits 0 (completed), 1 (busy) or 2 (error). It checks the configuration and Docker access first, replaces an existing task only with `-Force`, and supports `-WhatIf` ([OP-0005](docs/adr/operational/OP-0005-the-module-registers-the-weekly-maintenance-task-on-request.md)).
+  - For a Microsoft Store install of PowerShell, the task runs pwsh through its alias in `%LOCALAPPDATA%\Microsoft\WindowsApps`, because the Store's versioned folder disappears on every update.
+- `Invoke-FleetMaintenance` no longer fails with `docker inspect failed: 1` when a container is removed between `docker ps -a` and `docker inspect`, which happens all the time while CI jobs run. It asks again one container at a time and skips only those Docker says no longer exist. Any other `docker inspect` error still stops it before it removes anything.
 - CI measures code coverage (`scripts/Invoke-Tests.ps1`, `make test`), fails below an 80% floor, and uploads coverage and test results to Codecov.
 
 ## 0.4.0

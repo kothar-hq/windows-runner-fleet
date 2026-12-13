@@ -82,7 +82,7 @@ Describe 'RunnerFleet' {
 
     Describe 'the module' {
         BeforeAll {
-            $script:exported = @('Get-FleetConfig', 'Install-Compose', 'Invoke-FleetMaintenance', 'Set-RunnerCount', 'Start-RepoRunner',
+            $script:exported = @('Get-FleetConfig', 'Install-Compose', 'Invoke-FleetMaintenance', 'Register-FleetMaintenanceTask', 'Set-RunnerCount', 'Start-RepoRunner',
                 'Start-RunnerFleet', 'Stop-ActionRunner', 'Test-FleetCompose', 'Test-FleetConfig', 'Test-FleetDiskSpace')
         }
 
@@ -101,7 +101,7 @@ Describe 'RunnerFleet' {
         }
 
         It '<_> has help with a synopsis, an example and every parameter' -ForEach @(
-            'Get-FleetConfig', 'Install-Compose', 'Invoke-FleetMaintenance', 'Set-RunnerCount', 'Start-RepoRunner', 'Start-RunnerFleet',
+            'Get-FleetConfig', 'Install-Compose', 'Invoke-FleetMaintenance', 'Register-FleetMaintenanceTask', 'Set-RunnerCount', 'Start-RepoRunner', 'Start-RunnerFleet',
             'Stop-ActionRunner', 'Test-FleetCompose', 'Test-FleetConfig', 'Test-FleetDiskSpace'
         ) {
             $help = Get-Help $_ -Full
@@ -979,6 +979,9 @@ Describe 'RunnerFleet' {
                 Ids             = @{ 'windows-nano-gh-runner:2022' = 'sha256:runner'; 'windows-nano-artifact-cache:2025' = 'sha256:cache' }
                 ContainerIds    = @('c1')
                 ContainerImages = @('sha256:ccc', 'sha256:used', 'sha256:runner')
+                # Containers docker ps -a listed that are removed before docker inspect asks about them
+                Gone            = @()
+                InspectError    = $null
                 Runners         = @('windows-nano-ci-runner1-1|windows-nano-gh-runner:2022|windows-nano-ci', 'web|nginx|', 'someone-else-runner1-1|windows-nano-gh-runner:2022|someone-else')
                 Refuse          = @('sha256:bbb')
                 Rmi             = [Collections.Generic.List[string]]::new()
@@ -1018,7 +1021,14 @@ Describe 'RunnerFleet' {
                     'ps' { if ($args -contains '-a') { $global:Fake.ContainerIds } else { $global:Fake.Runners } }
                     'inspect' {
                         if ($args -contains '-f') { "RUNNER_NAME=$($args[-1])", 'RUNNER_URL=https://github.com/zippy1981/windows-nano-demos' }
-                        else { $global:Fake.ContainerImages }
+                        elseif ($global:Fake.InspectError) { $global:LASTEXITCODE = 1; $global:Fake.InspectError }
+                        else {
+                            # docker inspect prints what it found, then fails if any container no longer exists.
+                            $gone = @($args | Where-Object { $global:Fake.Gone -contains $_ })
+                            $asked = @($args | Where-Object { $global:Fake.ContainerIds -contains $_ })
+                            if ($asked.Count -gt $gone.Count) { $global:Fake.ContainerImages }
+                            foreach ($id in $gone) { $global:LASTEXITCODE = 1; Write-Error "Error: No such container: $id" -ErrorAction Continue }
+                        }
                     }
                     'rmi' {
                         $global:Fake.Rmi.Add($args[1])
@@ -1033,6 +1043,25 @@ Describe 'RunnerFleet' {
         AfterAll {
             $global:Fake = $null
             $global:Now = $null
+        }
+
+        Context 'a container removed between docker ps and docker inspect' {
+            It 'asks again one container at a time, skips the one that is gone, and still keeps images in use' {
+                $global:Fake.ContainerIds = @('c1', 'gone')
+                $global:Fake.Gone = @('gone')
+                $result = Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null 6>$null
+                $result.Status | Should -Be 'Completed'
+                ($result.Kept | Where-Object Category -EQ 'InUse').Id | Should -Contain 'sha256:ccc'
+                $global:Fake.Rmi | Should -Not -Contain 'sha256:ccc'
+                $global:Fake.Calls | Should -Contain 'inspect --format {{.Image}} c1'
+                $global:Fake.Calls | Should -Contain 'inspect --format {{.Image}} gone'
+            }
+
+            It 'still fails on any other docker inspect error, and removes nothing' {
+                $global:Fake.InspectError = 'Error response from daemon: the daemon is shutting down'
+                { Invoke-FleetMaintenance -ConfigPath $script:repoConfig 3>$null 6>$null } | Should -Throw '*docker inspect*shutting down*'
+                $global:Fake.Rmi | Should -BeNullOrEmpty
+            }
         }
 
         Context 'a busy runner' {
@@ -1345,6 +1374,117 @@ Describe 'RunnerFleet' {
 
             It 'gives $null for text it doesn''t know' {
                 InModuleScope RunnerFleet { ConvertFrom-DockerCreatedAt 'yesterday' } | Should -BeNullOrEmpty
+            }
+        }
+    }
+
+    Describe 'Register-FleetMaintenanceTask' {
+        BeforeEach {
+            $global:Registered = [Collections.Generic.List[object]]::new()
+            $global:Elevated = $false
+            $global:DockerReachable = $true
+            $global:ExistingTask = $null
+            Mock Test-FleetElevated { $global:Elevated } -ModuleName RunnerFleet
+            Mock Test-FleetDockerReachable { $global:DockerReachable } -ModuleName RunnerFleet
+            Mock Get-ScheduledTask { $global:ExistingTask } -ModuleName RunnerFleet
+            # The New-ScheduledTask* cmdlets only build objects in memory, so they run for real; registering is mocked.
+            Mock Register-ScheduledTask {
+                $global:Registered.Add([pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Action = $Action; Trigger = $Trigger; Principal = $Principal; Settings = $Settings; Force = [bool]$Force })
+            } -ModuleName RunnerFleet
+            $script:logs = Join-Path $TestDrive 'logs'
+        }
+
+        It '-WhatIf returns the plan and registers nothing' {
+            $plan = Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs -WhatIf
+            $plan.Registered | Should -BeFalse
+            $plan.TaskPath | Should -Be '\RunnerFleet\'
+            $plan.RunLevel | Should -Be 'Limited'
+            $plan.Schedule | Should -Be 'Weekly on Sunday at 03:00'
+            $plan.Argument | Should -BeLike "-NoProfile -NonInteractive -Command `"*`""
+            $plan.Argument | Should -BeLike "*-ConfigPath '$((Resolve-Path $script:repoConfig).Path)' -Wait '02:00:00'*"
+            $plan.Argument | Should -BeLike "*Import-Module '*RunnerFleet.psd1'*"
+            Should -Invoke Register-ScheduledTask -ModuleName RunnerFleet -Times 0 -Exactly
+        }
+
+        It 'registers a weekly, non-elevated task for the current user, only while logged on' {
+            $result = Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs -DaysOfWeek Sunday, Wednesday -At '02:30' -Wait '01:00:00'
+            $result.Registered | Should -BeTrue
+            $global:Registered.Count | Should -Be 1
+            $task = $global:Registered[0]
+            $task.TaskName | Should -Be 'RunnerFleet maintenance'
+            $task.Principal.UserId | Should -Be ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+            "$($task.Principal.LogonType)" | Should -Be 'Interactive'
+            "$($task.Principal.RunLevel)" | Should -Be 'Limited'
+            $task.Trigger.DaysOfWeek | Should -Be 9 -Because 'Sunday (1) and Wednesday (8)'
+            [DateTimeOffset]::Parse($task.Trigger.StartBoundary).LocalDateTime.ToString('HH:mm') | Should -Be '02:30'
+            $task.Settings.ExecutionTimeLimit | Should -Be 'PT3H'
+            "$($task.Settings.MultipleInstances)" | Should -Be 'IgnoreNew'
+            $task.Action.Execute | Should -Be (InModuleScope RunnerFleet { Get-FleetPwshPath })
+            $task.Action.Arguments | Should -BeLike "*-Wait '01:00:00'*"
+            $task.Action.Arguments | Should -Not -BeLike '*-StaleCiOlderThan*'
+            $task.Force | Should -BeFalse
+        }
+
+        It 'passes -StaleCiOlderThan and -IncludeOrphanReport, and runs elevated for the report' {
+            $global:Elevated = $true
+            Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs -StaleCiOlderThan 7.00:00:00 -IncludeOrphanReport | Out-Null
+            $task = $global:Registered[0]
+            "$($task.Principal.RunLevel)" | Should -Be 'Highest'
+            $task.Action.Arguments | Should -BeLike "*-StaleCiOlderThan '7.00:00:00' -IncludeOrphanReport*"
+        }
+
+        It 'refuses -IncludeOrphanReport from a session that is not elevated' {
+            { Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs -IncludeOrphanReport } | Should -Throw '*elevated*'
+            $global:Registered.Count | Should -Be 0
+        }
+
+        It 'refuses when this non-elevated session cannot reach Docker' {
+            $global:DockerReachable = $false
+            { Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs } | Should -Throw "*can't reach the Docker engine*"
+            $global:Registered.Count | Should -Be 0
+        }
+
+        It 'warns from an elevated session, which hides whether the user can reach Docker without elevation' {
+            $global:Elevated = $true
+            Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs -WarningVariable warned -WarningAction SilentlyContinue | Out-Null
+            "$warned" | Should -BeLike '*runs without elevation*'
+            Should -Invoke Test-FleetDockerReachable -ModuleName RunnerFleet -Times 0 -Exactly
+        }
+
+        It 'refuses to replace an existing task without -Force, and replaces it with -Force' {
+            $global:ExistingTask = [pscustomobject]@{ TaskName = 'RunnerFleet maintenance' }
+            { Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs } | Should -Throw '*already exists*-Force*'
+            Register-FleetMaintenanceTask -ConfigPath $script:repoConfig -LogDirectory $script:logs -Force | Out-Null
+            $global:Registered[0].Force | Should -BeTrue
+        }
+
+        It 'checks the configuration before registering' {
+            $bad = New-TestConfig 'bad-for-task' "@{ GitHub = @{ Owner = 'octo-org' } }"
+            { Register-FleetMaintenanceTask -ConfigPath $bad -LogDirectory $script:logs } | Should -Throw '*problem*'
+            { Register-FleetMaintenanceTask -ConfigPath (Join-Path $TestDrive 'missing.psd1') -LogDirectory $script:logs } | Should -Throw
+            $global:Registered.Count | Should -Be 0
+        }
+
+        It 'builds a command that parses, uses no double quotes, and quotes paths with apostrophes' {
+            $command = InModuleScope RunnerFleet {
+                Get-FleetMaintenanceTaskCommand -ManifestPath "C:\o'brien\RunnerFleet.psd1" -ConfigPath 'C:\fleet\fleet.psd1' -LogDirectory 'C:\logs' -Wait '02:00:00' -StaleCiOlderThan '7.00:00:00'
+            }
+            $command | Should -Not -Match '"'
+            $command | Should -BeLike "*Import-Module 'C:\o''brien\RunnerFleet.psd1'*"
+            { [scriptblock]::Create($command) } | Should -Not -Throw
+            $command | Should -BeLike '*exit $code'
+        }
+
+        It 'runs a Microsoft Store pwsh through its alias, which survives updates, and any other pwsh as it is' {
+            $appData = Join-Path $TestDrive 'appdata'
+            New-Item -ItemType Directory -Path (Join-Path $appData 'Microsoft\WindowsApps') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $appData 'Microsoft\WindowsApps\pwsh.exe') -Value ''
+            $store = 'C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\pwsh.exe'
+            InModuleScope RunnerFleet -Parameters @{ Store = $store; AppData = $appData } {
+                Get-FleetPwshPath -Path $Store -LocalAppData $AppData | Should -Be (Join-Path $AppData 'Microsoft\WindowsApps\pwsh.exe')
+                Get-FleetPwshPath -Path 'C:\Program Files\PowerShell\7\pwsh.exe' -LocalAppData $AppData | Should -Be 'C:\Program Files\PowerShell\7\pwsh.exe'
+                Get-FleetPwshPath -Path $Store -LocalAppData (Join-Path $AppData 'none') -WarningVariable warned -WarningAction SilentlyContinue | Should -Be $Store
+                "$warned" | Should -BeLike '*changes on every update*'
             }
         }
     }

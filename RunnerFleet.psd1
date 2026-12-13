@@ -15,6 +15,7 @@
         'Get-FleetConfig'
         'Install-Compose'
         'Invoke-FleetMaintenance'
+        'Register-FleetMaintenanceTask'
         'Set-RunnerCount'
         'Start-RepoRunner'
         'Start-RunnerFleet'
