@@ -35,7 +35,7 @@ A self-hosted runner with the Docker pipe is **administrator on the host**. Any 
 - **Docker Engine in Windows containers mode**, with the `Containers` feature, and enough disk for base images and build cache: 100 GB or more is comfortable. The module refuses to start runners below `Disk.MinFreeGB` free (20 GB by default).
 - **PowerShell 7.4 or later**, run as an administrator on the host.
 - **The `gh` CLI**, logged in as an administrator of the repository or organization, so the module can fetch registration tokens. Or pass a token to `-RegistrationToken` yourself.
-- **A runner image**: [`zippy1981/windows-nano-gh-runner`](https://hub.docker.com/r/zippy1981/windows-nano-gh-runner) (built from windows-nano-demos' [`nano-server-gh-runner`](https://github.com/zippy1981/windows-nano-demos/tree/main/nano-server/nano-server-gh-runner)), or your own image that meets [the runner image contract](#the-runner-image-contract). Pull it before starting the fleet.
+- **A runner image**: [`zippy1981/windows-nano-gh-runner`](https://hub.docker.com/r/zippy1981/windows-nano-gh-runner), built from [kothar-hq/windows-runner-fleet-images](https://github.com/kothar-hq/windows-runner-fleet-images) (the runner image and the artifact cache, with their security scans), or your own image that meets [the runner image contract](#the-runner-image-contract). Pull it before starting the fleet.
 - **docker compose**: the module downloads the pinned standalone binary and checks its SHA-256 (`Install-Compose`), so no plugin is needed.
 
 ## Install
