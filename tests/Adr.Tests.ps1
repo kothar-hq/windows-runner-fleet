@@ -287,7 +287,7 @@ Describe 'Test-Adr.ps1' {
         It 'passes its own ADRs' {
             $repositoryRoot = Split-Path -Parent $PSScriptRoot
             $result = script:Invoke-Validator $repositoryRoot
-            $result.ExitCode | Should -Be 0
+            $result.ExitCode | Should -Be 0 -Because "Test-Adr.ps1 reported:`n$($result.Text)`n"
         }
     }
 }
