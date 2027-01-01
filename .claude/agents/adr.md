@@ -16,7 +16,8 @@ Write only under `docs/adr/`.
 - Naming: `<PREFIX>-NNNN-kebab-title.md`.
 - Required: `**Date:** YYYY-MM-DD`, `**Status:** Proposed|Accepted|Superseded`.
 - On main: Accepted or Superseded only. Never edit accepted ADR body.
-- Supersession: new ADR, old ADR status becomes `Superseded by [ID](...)`.
+- Supersession: new ADR, old ADR gets `**Status:** Superseded` and `**Superseded by:** [ID](...)`.
+- Partial change: new ADR, old ADR stays Accepted and gets `**Amended by:** [ID](...)`.
 - Update `docs/adr/README.md` index in same change.
 
 Use templates in `docs/adr/templates/`. Keep markdownlint-clean.

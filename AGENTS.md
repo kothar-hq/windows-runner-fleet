@@ -16,8 +16,8 @@ in sync with `.claude/`.
 
 - Plan before non-trivial work; write plans under `plans/`.
 - Significant decisions require ADRs under `docs/adr/`.
-- ADRs on `main` are immutable except supersession metadata (`Status`,
-  `Superseded by`) and only when moving to `Superseded`.
+- ADRs on `main` are immutable except their `Status` (only to `Superseded`),
+  `Superseded by` and `Amended by` lines.
 - Markdown must pass markdownlint with repo config; do not disable rules to pass.
 - PowerShell only: scripts, tests and CI helpers are PowerShell 7.4+ with Pester 5 and PSScriptAnalyzer;
   no Python, `uv` or pytest ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)).
