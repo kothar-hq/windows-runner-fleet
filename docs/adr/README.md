@@ -39,3 +39,4 @@ ADRs capture significant decisions. They explain why, not just what.
 | Platform | [PLT-0003](platform/PLT-0003-several-runners-per-container-are-drained-as-one-unit-and-verified-after-start.md) | Several runners per container are drained as one unit and verified after start | Accepted | 2026-12-11 |
 | Platform | [PLT-0004](platform/PLT-0004-the-repository-uses-powershell-only.md) | The repository uses PowerShell only | Accepted | 2026-12-11 |
 | Security | [SEC-0001](security/SEC-0001-security-model.md) | Security model | Accepted | 2026-12-10 |
+| Operational | [OP-9999](operational/OP-9999-throwaway-proof.md) | Throwaway proof | Proposed | 2027-01-01 |
