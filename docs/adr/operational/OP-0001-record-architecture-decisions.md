@@ -13,6 +13,8 @@ contributors repeat analysis or unknowingly violate constraints.
 
 ## Decision
 
+This sentence rewrites an accepted decision.
+
 We will record significant decisions as categorized Markdown ADRs under
 `docs/adr/`, numbered sequentially per category (`OP-0001`, `BIZ-0001`, etc.).
 The index at `docs/adr/README.md` is updated in the same change as every ADR
