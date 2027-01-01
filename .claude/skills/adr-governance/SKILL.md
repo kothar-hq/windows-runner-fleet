@@ -14,7 +14,7 @@ description: Create, validate, and supersede categorized ADRs with immutable-mai
 
 ## Merge to main
 
-- Status must be `Accepted` or `Superseded`.
+- Status must be `Accepted` or `Superseded`; CI fails a pull request into `main` with a `Proposed` ADR.
 - Never edit accepted ADR body on main.
 - Supersede by adding new ADR and changing old ADR only: `Status`, `Superseded by`.
 

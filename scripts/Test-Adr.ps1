@@ -5,7 +5,8 @@ Validates ADR structure, status, and main-branch immutability.
 A PowerShell port of the template's validate-adrs.py, with the same rules, messages and exit codes. It checks the ADRs
 under docs/adr: the file name matches docs/adr/<category>/<PREFIX>-NNNN-kebab-title.md, the prefix belongs to the
 category, `**Date:** YYYY-MM-DD` and `**Status:**` are present, and the status is Accepted or Superseded on a branch
-named main. An ADR that already exists at HEAD may only change its Status (to Superseded) and Superseded by lines.
+named main and in a pull request into main (-TargetBranch). An ADR that already exists at HEAD may only change its
+Status (to Superseded) and Superseded by lines.
 
 When ADR files are staged, only the staged content is checked. Otherwise every ADR in the working tree is checked.
 Files under docs/adr whose names don't match the pattern (the index, the templates) are ignored.
@@ -14,16 +15,23 @@ Needs git. Output is a report on the output stream: "ADR validation passed", or 
 "- <path>: <problem>" line per problem. The exit code is 0 when the ADRs pass and 1 when they don't.
 .PARAMETER RepositoryRoot
 The git repository to check. Defaults to the parent of this script's folder.
+.PARAMETER TargetBranch
+The branch a pull request merges into. When it is main, a Proposed ADR fails before the merge, not after it. Defaults to
+$env:GITHUB_BASE_REF, which GitHub Actions sets for pull requests only.
 .EXAMPLE
 ./scripts/Test-Adr.ps1
 .EXAMPLE
 ./scripts/Test-Adr.ps1 -RepositoryRoot C:\src\other-repo
+.EXAMPLE
+./scripts/Test-Adr.ps1 -TargetBranch main
+Checks a feature branch as its pull request into main will be checked.
 #>
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
     [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
-    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot)
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [AllowEmptyString()][string]$TargetBranch = $env:GITHUB_BASE_REF
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -120,6 +128,7 @@ function Test-AdrFile {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Branch,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$TargetBranch,
         [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Errors
     )
     $match = [regex]::Match($Path, $adrPattern)
@@ -137,8 +146,13 @@ function Test-AdrFile {
         $Errors.Add("${Path}: missing '**Status:**'")
         return
     }
-    if ($Branch -ceq 'main' -and $status.ToLowerInvariant() -notin $allowedOnMain) {
-        $Errors.Add("${Path}: on main status must be Accepted or Superseded (got '$status')")
+    if ($status.ToLowerInvariant() -notin $allowedOnMain) {
+        if ($Branch -ceq 'main') {
+            $Errors.Add("${Path}: on main status must be Accepted or Superseded (got '$status')")
+        }
+        elseif ($TargetBranch -ceq 'main') {
+            $Errors.Add("${Path}: status must be Accepted or Superseded before merging into main (got '$status')")
+        }
     }
 
     $old = Get-GitContent -Reference "HEAD:$Path"
@@ -159,7 +173,7 @@ $files = @(Get-StagedAdr)
 if ($files.Count) {
     foreach ($path in $files) {
         $content = Get-GitContent -Reference ":$path"
-        if ($null -ne $content) { Test-AdrFile -Path $path -Content $content -Branch $branch -Errors $errors }
+        if ($null -ne $content) { Test-AdrFile -Path $path -Content $content -Branch $branch -TargetBranch $TargetBranch -Errors $errors }
     }
 }
 else {
@@ -172,7 +186,7 @@ else {
         foreach ($path in $adrFiles) {
             if ($path -cnotmatch $adrPattern) { continue }
             $content = [IO.File]::ReadAllText((Join-Path $rootFull $path), [Text.UTF8Encoding]::new($false))
-            Test-AdrFile -Path $path -Content $content -Branch $branch -Errors $errors
+            Test-AdrFile -Path $path -Content $content -Branch $branch -TargetBranch $TargetBranch -Errors $errors
         }
     }
 }

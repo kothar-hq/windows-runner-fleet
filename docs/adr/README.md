@@ -15,7 +15,8 @@ ADRs capture significant decisions. They explain why, not just what.
 
 1. Number sequentially within category: `OP-0001-kebab-title.md`.
 2. Lifecycle: `Proposed` -> `Accepted` -> `Superseded`.
-3. On `main`, ADR status must be `Accepted` or `Superseded`.
+3. On `main`, ADR status must be `Accepted` or `Superseded`. CI fails a pull request into `main` that has a
+   `Proposed` ADR, so accept it before merging.
 4. Accepted ADR bodies are immutable. To reverse, create a new ADR and mark the old
    one `Superseded by [NEW-ID](...)`; only `Status` and `Superseded by` change.
 5. Every ADR has `**Date:** YYYY-MM-DD`.
