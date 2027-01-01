@@ -265,14 +265,14 @@ The artifact cache image, when `Cache.Enabled` is `$true`, answers `http://local
 
 ## Development
 
-CI runs on GitHub-hosted runners only (`.github/workflows/ci.yml`): actionlint, PSScriptAnalyzer with the rules in `tools/psscriptanalyzer/`, Pester on Windows (including the compose files' safety rules), `compose config` for every file combination, and `Test-FleetCompose` end to end on `windows-2025` (weekly, by hand, and on pull requests that change `compose/`). Locally:
+CI runs on GitHub-hosted runners only (`.github/workflows/ci.yml`): actionlint, PSScriptAnalyzer with the rules in `tools/psscriptanalyzer/`, Pester on Windows (including the compose files' safety rules and the ADR validator's tests), `compose config` for every file combination, and `Test-FleetCompose` end to end on `windows-2025` (weekly, by hand, and on pull requests that change `compose/`). Locally:
 
 ```sh
-make lint   # markdownlint, PSScriptAnalyzer
+make lint   # markdownlint, ADR validation, PSScriptAnalyzer
 make test   # Pester, with code coverage (scripts/Invoke-Tests.ps1)
 ```
 
-The repository uses PowerShell only ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)). The compose tests read YAML with the `powershell-yaml` module, which `make test` needs once: `Install-PSResource powershell-yaml -Version 0.4.12 -TrustRepository`. The ADRs are checked by the shared [adr-governance](https://github.com/kothar-hq/adr-governance) action ([OP-0006](docs/adr/operational/OP-0006-the-shared-adr-governance-action-checks-adrs.md)); `make adr-validate` runs it from a clone next to this repository.
+The repository uses PowerShell only ([PLT-0004](docs/adr/platform/PLT-0004-the-repository-uses-powershell-only.md)). The compose tests read YAML with the `powershell-yaml` module, which `make test` needs once: `Install-PSResource powershell-yaml -Version 0.4.12 -TrustRepository`. The ADR validator is `scripts/Test-Adr.ps1`.
 
 `make test` writes `coverage.xml` (Cobertura) and `test-results.xml` (JUnit), and fails when a test fails or coverage of `RunnerFleet.psm1` and `scripts/` drops below 80%. CI uploads both to [Codecov](https://codecov.io/gh/kothar-hq/windows-runner-fleet), whose checks are informational. Raise the floor in `scripts/Invoke-Tests.ps1` as coverage grows; never lower it to get a change through.
 
@@ -289,3 +289,4 @@ A release is a merged pull request that changes `ModuleVersion` in `RunnerFleet.
 | `compose/compose.ci.yaml` | `Test-FleetCompose`'s overrides: throwaway volumes, and a connectivity check instead of registering |
 | `tests/RunnerFleet.Tests.ps1` | Pester tests, run against windows-nano-demos' configuration and against an organization's |
 | `tests/ComposeFiles.Tests.ps1`, `tests/ComposeFiles.Helpers.ps1` | Pester tests of the compose files' safety rules and the module's source (need `powershell-yaml`), and their helpers |
+| `scripts/Test-Adr.ps1`, `tests/Adr.Tests.ps1` | The ADR validator and its Pester tests |

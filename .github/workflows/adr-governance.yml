@@ -24,3 +24,16 @@ jobs:
       - uses: kothar-hq/adr-governance@5a9aca500eef4f4083820aa7f82878624e803265 # v1.0.0
         with:
           format: categorized
+
+  # This repository's own validator, until the next pull request removes it
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate ADRs
+        shell: pwsh
+        run: ./scripts/Test-Adr.ps1
