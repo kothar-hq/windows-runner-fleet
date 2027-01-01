@@ -1,7 +1,7 @@
 # OP-0005: The module registers the weekly maintenance task on request
 
 **Date:** 2026-12-13
-**Status:** Proposed
+**Status:** Accepted
 **Supersedes:** —
 **Superseded by:** —
 
