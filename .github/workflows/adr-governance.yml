@@ -9,6 +9,8 @@ on:
       - 'tests/Adr.Tests.ps1'
       - '.github/workflows/adr-governance.yml'
   pull_request:
+    # edited: a stacked pull request gets the rules for main when its base changes to main
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'docs/adr/**'
       - 'scripts/Test-Adr.ps1'

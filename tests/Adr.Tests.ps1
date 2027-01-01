@@ -50,9 +50,10 @@ BeforeAll {
         $repository
     }
 
-    # Runs the validator and returns its exit code and output lines.
-    function script:Invoke-Validator([string]$Repository) {
-        $output = @(& $script:validator -RepositoryRoot $Repository 2>&1 | ForEach-Object { "$_" })
+    # Runs the validator and returns its exit code and output lines. $TargetBranch is always passed, so the fixtures
+    # don't pick up GITHUB_BASE_REF from the pull request that CI is testing.
+    function script:Invoke-Validator([string]$Repository, [string]$TargetBranch = '') {
+        $output = @(& $script:validator -RepositoryRoot $Repository -TargetBranch $TargetBranch 2>&1 | ForEach-Object { "$_" })
         [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Text = $output -join "`n" }
     }
 }
@@ -189,11 +190,47 @@ Describe 'Test-Adr.ps1' {
             (script:Invoke-Validator $repository).ExitCode | Should -Be 0
         }
 
-        It 'allows Proposed on a detached HEAD, as in a pull request checkout' {
+        It 'allows Proposed on a detached HEAD with no target branch' {
             $repository = script:New-AdrRepository
             script:Invoke-TestGit $repository @('checkout', '--quiet', '--detach')
             script:Write-TestFile $repository 'docs/adr/platform/PLT-0002-new.md' (script:New-AdrText -Status 'Proposed')
             (script:Invoke-Validator $repository).ExitCode | Should -Be 0
+        }
+    }
+
+    Context 'status in a pull request' {
+        BeforeEach {
+            # A pull request checkout is a detached HEAD with the ADR committed
+            $script:pullRequest = script:New-AdrRepository -Branch 'feature'
+            script:Write-TestFile $script:pullRequest 'docs/adr/platform/PLT-0002-new.md' (script:New-AdrText -Status 'Proposed')
+            script:Invoke-TestGit $script:pullRequest @('add', '--all')
+            script:Invoke-TestGit $script:pullRequest @('commit', '--quiet', '--message', 'propose')
+            script:Invoke-TestGit $script:pullRequest @('checkout', '--quiet', '--detach')
+        }
+
+        It 'fails Proposed in a pull request into main' {
+            $result = script:Invoke-Validator $script:pullRequest -TargetBranch 'main'
+            $result.ExitCode | Should -Be 1
+            $result.Output | Should -Be @('ADR validation failed:', "- docs/adr/platform/PLT-0002-new.md: status must be Accepted or Superseded before merging into main (got 'Proposed')")
+        }
+
+        It 'allows Proposed in a pull request into another branch, as in a stack' {
+            (script:Invoke-Validator $script:pullRequest -TargetBranch 'feature').ExitCode | Should -Be 0
+        }
+
+        It 'passes Accepted in a pull request into main' {
+            (script:Invoke-Validator (script:New-AdrRepository -Branch 'feature') -TargetBranch 'main').ExitCode | Should -Be 0
+        }
+
+        It 'reads the target branch from GITHUB_BASE_REF by default' {
+            $before = $env:GITHUB_BASE_REF
+            try {
+                $env:GITHUB_BASE_REF = 'main'
+                $output = @(& $script:validator -RepositoryRoot $script:pullRequest)
+                $LASTEXITCODE | Should -Be 1
+                $output[1] | Should -BeLike '*before merging into main*'
+            }
+            finally { $env:GITHUB_BASE_REF = $before }
         }
     }
 
@@ -286,7 +323,7 @@ Describe 'Test-Adr.ps1' {
     Context 'this repository' {
         It 'passes its own ADRs' {
             $repositoryRoot = Split-Path -Parent $PSScriptRoot
-            $result = script:Invoke-Validator $repositoryRoot
+            $result = script:Invoke-Validator $repositoryRoot -TargetBranch $env:GITHUB_BASE_REF
             $result.ExitCode | Should -Be 0 -Because "Test-Adr.ps1 reported:`n$($result.Text)`n"
         }
     }
